@@ -3,10 +3,9 @@ package h2c
 import (
 	"context"
 	"errors"
-	nhttp "net/http"
-	"strconv"
 
 	errs "github.com/sukoshi-lab/go-http/internal/dialer/h2c/errors"
+	"github.com/sukoshi-lab/go-http/internal/dialer/hdr"
 	"github.com/sukoshi-lab/go-http/internal/http"
 
 	"golang.org/x/net/http2"
@@ -67,20 +66,7 @@ func (s *Stream) writeRequest(ctx context.Context, req *http.PreparedRequest) er
 	errCh := make(chan error, 1)
 	go func() {
 		err := s.WriteHeaders(ctx, func(f func(k, v string)) {
-			f(":method", req.Method)
-			f(":authority", req.HeaderHost)
-			if req.Method != "CONNECT" {
-				f(":scheme", req.U.Scheme)
-				f(":path", req.U.RequestURI())
-			}
-			for k, v := range req.Header {
-				for _, v := range v {
-					f(k, v)
-				}
-			}
-			if hasBody && req.ContentLength != -1 {
-				f("content-length", strconv.FormatInt(req.ContentLength, 10))
-			}
+			hdr.WriteRequestFields(req, hasBody, f)
 		}, !hasBody /* && request has no trailers */)
 		writtenHeaders() // the next request may start writing its headers
 		if err == nil && hasBody {
@@ -107,19 +93,9 @@ func (s *Stream) readResponse(ctx context.Context, resp *http.Response) error {
 	}
 	resp.Header = make(http.Header)
 	for _, hf := range frame.Fields {
-		if len(hf.Name) > 0 && hf.Name[0] == ':' {
-			if hf.Name != ":status" {
-				return errors.New("invalid response header")
-			}
-			code, err := strconv.Atoi(hf.Value)
-			if err != nil {
-				return err
-			}
-			resp.StatusCode = code
-			resp.Status = hf.Value + " " + nhttp.StatusText(code)
-			continue
+		if err := hdr.ReadResponseField(hf.Name, hf.Value, resp); err != nil {
+			return err
 		}
-		resp.Header.Add(hf.Name, hf.Value)
 	}
 	resp.Proto = "HTTP/2.0"
 	resp.Body = s

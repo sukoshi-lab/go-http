@@ -3,11 +3,13 @@ package dialer
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 
 	"github.com/sukoshi-lab/go-http/internal/dialer/h2c"
+	"github.com/sukoshi-lab/go-http/internal/dialer/h3"
 	"github.com/sukoshi-lab/go-http/internal/dialer/http1"
 	"github.com/sukoshi-lab/go-http/internal/http"
 	"github.com/sukoshi-lab/go-http/utils/netpool"
@@ -64,6 +66,20 @@ func (d *CoreDialer) Dial(ctx context.Context, r *http.PreparedRequest) (http.Co
 	}
 	re, err := d.ConnPool.Connect(ctx, dialKey{addr, port, proxy},
 		func(ctx context.Context) (netpool.Conn, error) {
+			if d.H3 && r.U.Scheme == "https" {
+				if proxy != "" {
+					return nil, errors.New("h3: proxy is not supported")
+				}
+				config := d.TLSConfig.Clone()
+				if config == nil {
+					config = &tls.Config{}
+				}
+				config.NextProtos = []string{"h3"}
+				if config.ServerName == "" {
+					config.ServerName = r.U.Hostname()
+				}
+				return h3.Dial(ctx, net.JoinHostPort(addr, port), config)
+			}
 			var conn net.Conn
 			var err error
 			if proxy != "" {

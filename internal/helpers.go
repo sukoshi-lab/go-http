@@ -44,6 +44,14 @@ func (c *Client) DisableH2() (ok bool) {
 	return
 }
 
+// UseH3 makes https requests use QUIC with ALPN h3.
+func (c *Client) UseH3() (ok bool) {
+	return c.UseCoreDialer(func(d *dialer.CoreDialer) dialer.Dialer {
+		d.H3 = true
+		return d
+	})
+}
+
 func (c *Client) UseGetProxy(getProxy func(ctx context.Context, r *http.Request) (string, error)) (ok bool) {
 	return c.UseCoreDialer(func(d *dialer.CoreDialer) dialer.Dialer {
 		d.GetProxy = getProxy

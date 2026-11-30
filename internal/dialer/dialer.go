@@ -25,6 +25,8 @@ type CoreDialer struct {
 	ConnPool    *netpool.PoolGroup
 	GetProxy    func(ctx context.Context, r *http.Request) (string, error)
 	ProxyConfig *ProxyConfig
+
+	H3 bool // dial QUIC with ALPN h3 for https requests
 }
 
 func (d *CoreDialer) Clone() *CoreDialer {
@@ -34,6 +36,7 @@ func (d *CoreDialer) Clone() *CoreDialer {
 		ConnPool:      d.ConnPool.NewEmpty(),
 		GetProxy:      d.GetProxy,
 		ProxyConfig:   d.ProxyConfig.Clone(),
+		H3:            d.H3,
 	}
 }
 

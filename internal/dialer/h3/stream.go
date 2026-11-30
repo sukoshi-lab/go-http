@@ -1,0 +1,202 @@
+package h3
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"sync/atomic"
+
+	"github.com/quic-go/qpack"
+	"github.com/sukoshi-lab/go-http/internal/dialer/hdr"
+	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/utils/netpool"
+	"golang.org/x/net/quic"
+)
+
+type streamState uint32
+
+const (
+	streamStateIdle streamState = iota
+	streamStateOpen
+	streamStateClosed
+)
+
+const maxFieldSectionSize = 1 << 20
+
+// Stream is one request/response exchange on a QUIC bidirectional stream.
+type Stream struct {
+	*Conn
+	st    *quic.Stream
+	slot  netpool.Session
+	state uint32
+	body  *bodyReader
+}
+
+func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.Response) error {
+	atomic.StoreUint32(&s.state, uint32(streamStateOpen))
+	s.st.SetReadContext(ctx)
+	s.st.SetWriteContext(ctx)
+
+	body, err := req.GetBody()
+	if err != nil {
+		return err
+	}
+	defer body.Close() // request body is ALWAYS closed
+	hasBody := body != http.NoBody
+
+	var block bytes.Buffer
+	enc := qpack.NewEncoder(&block)
+	var encErr error
+	hdr.WriteRequestFields(req, hasBody, func(k, v string) {
+		if err := enc.WriteField(qpack.HeaderField{Name: k, Value: v}); err != nil && encErr == nil {
+			encErr = err
+		}
+	})
+	if encErr != nil {
+		return encErr
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	if err := writeFrame(s.st, frameHeaders, block.Bytes()); err != nil {
+		return err
+	}
+	if hasBody {
+		buf := make([]byte, 16*1024)
+		for {
+			n, rerr := body.Read(buf)
+			if n > 0 {
+				if err := writeFrame(s.st, frameData, buf[:n]); err != nil {
+					return err
+				}
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				return rerr
+			}
+		}
+	}
+	if err := s.st.Flush(); err != nil {
+		return err
+	}
+	s.st.CloseWrite()
+
+	resp.Header = make(http.Header)
+	for {
+		typ, length, err := readFrameHeader(s.st)
+		if err != nil {
+			return err
+		}
+		if typ != frameHeaders {
+			if err := discard(s.st, length); err != nil {
+				return err
+			}
+			continue
+		}
+		if length > maxFieldSectionSize {
+			return errors.New("h3: header section too large")
+		}
+		block := make([]byte, length)
+		if _, err := io.ReadFull(s.st, block); err != nil {
+			return err
+		}
+		next := qpack.NewDecoder().Decode(block)
+		for {
+			hf, err := next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if err := hdr.ReadResponseField(hf.Name, hf.Value, resp); err != nil {
+				return err
+			}
+		}
+		resp.Proto = "HTTP/3.0"
+		s.body = &bodyReader{s: s}
+		resp.Body = s.body
+		return nil
+	}
+}
+
+// finish ends the exchange and returns the pool slot.
+func (s *Stream) finish() {
+	if atomic.SwapUint32(&s.state, uint32(streamStateClosed)) == uint32(streamStateClosed) {
+		return
+	}
+	if s.slot != nil {
+		slot := s.slot
+		s.slot = nil
+		slot.Release(false)
+	}
+}
+
+type bodyReader struct {
+	s      *Stream
+	remain uint64
+	done   bool
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.done {
+		return 0, io.EOF
+	}
+	for {
+		if b.remain > 0 {
+			if uint64(len(p)) > b.remain {
+				p = p[:int(b.remain)]
+			}
+			n, err := b.s.st.Read(p)
+			b.remain -= uint64(n)
+			if err != nil {
+				if err == io.EOF {
+					b.finish()
+					return n, io.EOF
+				}
+				b.finish()
+				return n, err
+			}
+			return n, nil
+		}
+		typ, length, err := readFrameHeader(b.s.st)
+		if err != nil {
+			b.finish()
+			if err == io.EOF {
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		if typ != frameData {
+			if err := discard(b.s.st, length); err != nil {
+				b.finish()
+				return 0, err
+			}
+			continue
+		}
+		b.remain = length
+	}
+}
+
+func (b *bodyReader) Close() error {
+	if b.done {
+		return nil
+	}
+	b.s.st.Reset(0x10c) // H3_REQUEST_CANCELLED
+	b.finish()
+	return nil
+}
+
+func (b *bodyReader) finish() {
+	if b.done {
+		return
+	}
+	b.done = true
+	b.s.finish()
+}
