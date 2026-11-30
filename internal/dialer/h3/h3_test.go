@@ -21,7 +21,7 @@ import (
 	"golang.org/x/net/quic"
 )
 
-func testCert(t *testing.T) tls.Certificate {
+func testCert(t testing.TB) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -43,7 +43,7 @@ func testCert(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-func serve(t *testing.T, ep *quic.Endpoint, reqTrailer chan<- string) {
+func serve(t testing.TB, ep *quic.Endpoint, reqTrailer chan<- string) {
 	conn, err := ep.Accept(context.Background())
 	if err != nil {
 		return
@@ -61,7 +61,7 @@ func serve(t *testing.T, ep *quic.Endpoint, reqTrailer chan<- string) {
 	}
 }
 
-func handleRequest(t *testing.T, st *quic.Stream, reqTrailer chan<- string) {
+func handleRequest(t testing.TB, st *quic.Stream, reqTrailer chan<- string) {
 	typ, length, err := readFrameHeader(st)
 	if err != nil || typ != frameHeaders {
 		t.Errorf("server: first frame type=%d err=%v", typ, err)
@@ -125,7 +125,11 @@ func handleRequest(t *testing.T, st *quic.Stream, reqTrailer chan<- string) {
 	}
 	enc.Close()
 	writeFrame(st, frameHeaders, buf.Bytes())
-	writeFrame(st, frameData, []byte("hello h3"))
+	body := []byte("hello h3")
+	if path == "/large" {
+		body = bytes.Repeat([]byte("x"), 1<<20)
+	}
+	writeFrame(st, frameData, body)
 
 	var tb bytes.Buffer
 	tenc := qpack.NewEncoder(&tb)
