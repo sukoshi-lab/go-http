@@ -1,13 +1,18 @@
 package h2c
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
 
+	errs "github.com/sukoshi-lab/go-http/internal/dialer/h2c/errors"
+	"github.com/sukoshi-lab/go-http/internal/http"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // startConn runs the client handshake against a frame-level peer on the other
@@ -124,5 +129,135 @@ func TestPingAck(t *testing.T) {
 		if g, ok := f.(*http2.GoAwayFrame); ok {
 			t.Fatalf("unexpected GOAWAY %v", g.ErrCode)
 		}
+	}
+}
+
+func TestContentLengthMismatch(t *testing.T) {
+	c, fr, srv := startConn(t)
+	pr, err := (&http.Request{Method: "GET", URL: "https://example.com/"}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := &http.Response{}
+	done := make(chan error, 1)
+	go func() { done <- c.Do(context.Background(), pr, resp) }()
+
+	srv.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := f.(*http2.HeadersFrame); ok {
+			break
+		}
+	}
+
+	var buf bytes.Buffer
+	enc := hpack.NewEncoder(&buf)
+	enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+	enc.WriteField(hpack.HeaderField{Name: "content-length", Value: "5"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: buf.Bytes(), EndHeaders: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fr.WriteData(1, true, []byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !errors.Is(err, errs.ErrContentLength) {
+		t.Fatalf("read error = %v, want ErrContentLength", err)
+	}
+}
+
+func readRequestHeaders(t *testing.T, fr *http2.Framer, srv net.Conn) {
+	t.Helper()
+	srv.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := f.(*http2.HeadersFrame); ok {
+			return
+		}
+	}
+}
+
+func TestMalformedResponse(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields []hpack.HeaderField
+	}{
+		{"missing status", []hpack.HeaderField{{Name: "x-a", Value: "b"}}},
+		{"duplicate status", []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: ":status", Value: "200"}}},
+		{"pseudo after regular", []hpack.HeaderField{{Name: "x-a", Value: "b"}, {Name: ":status", Value: "200"}}},
+		{"uppercase name", []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "X-A", Value: "b"}}},
+		{"connection field", []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "connection", Value: "close"}}},
+		{"invalid value", []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "x-a", Value: "a\rb"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fr, srv := startConn(t)
+			pr, err := (&http.Request{Method: "GET", URL: "https://example.com/"}).Prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := &http.Response{}
+			done := make(chan error, 1)
+			go func() { done <- c.Do(context.Background(), pr, resp) }()
+			readRequestHeaders(t, fr, srv)
+
+			var buf bytes.Buffer
+			enc := hpack.NewEncoder(&buf)
+			for _, f := range tc.fields {
+				enc.WriteField(f)
+			}
+			if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: buf.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("malformed response was accepted")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timeout")
+			}
+		})
+	}
+}
+
+func TestDataBeforeHeaders(t *testing.T) {
+	c, fr, srv := startConn(t)
+	pr, err := (&http.Request{Method: "GET", URL: "https://example.com/"}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := &http.Response{}
+	done := make(chan error, 1)
+	go func() { done <- c.Do(context.Background(), pr, resp) }()
+	readRequestHeaders(t, fr, srv)
+
+	if err := fr.WriteData(1, false, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	enc := hpack.NewEncoder(&buf)
+	enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: buf.Bytes(), EndHeaders: true, EndStream: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("DATA before HEADERS was accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout")
 	}
 }

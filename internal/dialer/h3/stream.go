@@ -28,12 +28,18 @@ const maxFieldSectionSize = 1 << 20
 // Stream is one request/response exchange on a QUIC bidirectional stream.
 type Stream struct {
 	*Conn
-	st    *quic.Stream
-	slot  netpool.Session
-	state uint32
-	resp  *http.Response
-	body  *bodyReader
+	st        *quic.Stream
+	slot      netpool.Session
+	state     uint32
+	resp      *http.Response
+	reqMethod string
+	body      *bodyReader
 }
+
+var ErrContentLength = errors.New("h3: content-length does not match the received data")
+
+// h3MessageError is RFC 9114 Section 8.1 H3_MESSAGE_ERROR.
+const h3MessageError = 0x10e
 
 func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.Response) error {
 	atomic.StoreUint32(&s.state, uint32(streamStateOpen))
@@ -108,6 +114,10 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 		if err != nil {
 			return err
 		}
+		if typ == frameData {
+			s.st.Reset(h3MessageError)
+			return errors.New("h3: DATA before response headers")
+		}
 		if typ != frameHeaders {
 			if err := discard(s.st, length); err != nil {
 				return err
@@ -122,6 +132,8 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 			return err
 		}
 		resp.Header = make(http.Header)
+		resp.ContentLength = -1
+		var dec hdr.ResponseHeader
 		next := qpack.NewDecoder().Decode(block)
 		for {
 			hf, err := next()
@@ -131,9 +143,14 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 			if err != nil {
 				return err
 			}
-			if err := hdr.ReadResponseField(hf.Name, hf.Value, resp); err != nil {
+			if err := dec.Field(hf.Name, hf.Value, resp); err != nil {
+				s.st.Reset(h3MessageError)
 				return err
 			}
+		}
+		if err := dec.Done(); err != nil {
+			s.st.Reset(h3MessageError)
+			return err
 		}
 		// RFC 9114 Section 4.1: informational responses precede the final one.
 		if resp.StatusCode/100 == 1 {
@@ -159,9 +176,10 @@ func (s *Stream) finish() {
 }
 
 type bodyReader struct {
-	s      *Stream
-	remain uint64
-	done   bool
+	s       *Stream
+	remain  uint64
+	readLen int64
+	done    bool
 }
 
 func (b *bodyReader) Read(p []byte) (int, error) {
@@ -178,6 +196,7 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 			}
 			n, err := b.s.st.Read(p)
 			b.remain -= uint64(n)
+			b.readLen += int64(n)
 			if err != nil {
 				if err == io.EOF {
 					b.finish()
@@ -192,6 +211,9 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 		if err != nil {
 			b.finish()
 			if err == io.EOF {
+				if !b.contentLengthOK() {
+					return 0, ErrContentLength
+				}
 				return 0, io.EOF
 			}
 			return 0, err
@@ -224,6 +246,10 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 					b.finish()
 					return 0, errors.New("h3: pseudo-header in trailers")
 				}
+				if err := hdr.ValidField(hf.Name, hf.Value); err != nil {
+					b.finish()
+					return 0, err
+				}
 				b.s.resp.Trailer.Add(hf.Name, hf.Value)
 			}
 			continue
@@ -246,6 +272,24 @@ func (b *bodyReader) Close() error {
 	b.s.st.Reset(0x10c) // H3_REQUEST_CANCELLED
 	b.finish()
 	return nil
+}
+
+// contentLengthOK checks the received body against the content-length header
+// (RFC 9114 Section 4.1.2). Messages defined to have no content are exempt.
+func (b *bodyReader) contentLengthOK() bool {
+	resp := b.s.resp
+	if resp == nil || resp.ContentLength < 0 {
+		return true
+	}
+	switch {
+	case b.s.reqMethod == "HEAD":
+		return true
+	case resp.StatusCode/100 == 1, resp.StatusCode == 204, resp.StatusCode == 304:
+		return true
+	case b.s.reqMethod == "CONNECT" && resp.StatusCode/100 == 2:
+		return true
+	}
+	return b.readLen == resp.ContentLength
 }
 
 func (b *bodyReader) finish() {

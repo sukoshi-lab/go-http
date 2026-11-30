@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -72,6 +73,7 @@ func handleRequest(t *testing.T, st *quic.Stream, reqTrailer chan<- string) {
 		return
 	}
 	var fields []qpack.HeaderField
+	var path string
 	next := qpack.NewDecoder().Decode(block)
 	for {
 		hf, err := next()
@@ -83,6 +85,9 @@ func handleRequest(t *testing.T, st *quic.Stream, reqTrailer chan<- string) {
 			return
 		}
 		fields = append(fields, hf)
+		if hf.Name == ":path" {
+			path = hf.Value
+		}
 	}
 	// the rest of the request: DATA frames, then optional trailers
 	for {
@@ -115,6 +120,9 @@ func handleRequest(t *testing.T, st *quic.Stream, reqTrailer chan<- string) {
 	var buf bytes.Buffer
 	enc := qpack.NewEncoder(&buf)
 	enc.WriteField(qpack.HeaderField{Name: ":status", Value: "200"})
+	if path == "/mismatch" {
+		enc.WriteField(qpack.HeaderField{Name: "content-length", Value: "100"})
+	}
 	enc.Close()
 	writeFrame(st, frameHeaders, buf.Bytes())
 	writeFrame(st, frameData, []byte("hello h3"))
@@ -196,5 +204,50 @@ func TestClient(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Error("server did not receive the request trailer")
+	}
+}
+
+func TestContentLengthMismatch(t *testing.T) {
+	cert := testCert(t)
+	srvTLS := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h3"}}
+	ep, err := quic.Listen("udp", "127.0.0.1:0", &quic.Config{TLSConfig: srvTLS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.Close(context.Background())
+	reqTrailer := make(chan string, 1)
+	go serve(t, ep, reqTrailer)
+
+	pool := x509.NewCertPool()
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.AddCert(leaf)
+	client, err := Dial(context.Background(), ep.LocalAddr().String(), &tls.Config{
+		RootCAs:    pool,
+		NextProtos: []string{"h3"},
+		ServerName: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Setup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	pr, err := (&http.Request{Method: "GET", URL: "https://example.com/mismatch"}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := &http.Response{}
+	if err := client.Do(context.Background(), pr, resp); err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !errors.Is(err, ErrContentLength) {
+		t.Fatalf("read error = %v, want ErrContentLength", err)
 	}
 }

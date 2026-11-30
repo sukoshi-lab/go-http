@@ -107,10 +107,17 @@ func (s *Stream) readResponse(ctx context.Context, resp *http.Response) error {
 			return err
 		}
 		resp.Header = make(http.Header)
+		resp.ContentLength = -1
+		var dec hdr.ResponseHeader
 		for _, hf := range frame.Fields {
-			if err := hdr.ReadResponseField(hf.Name, hf.Value, resp); err != nil {
+			if err := dec.Field(hf.Name, hf.Value, resp); err != nil {
+				s.Reset(http2.ErrCodeProtocol, false)
 				return err
 			}
+		}
+		if err := dec.Done(); err != nil {
+			s.Reset(http2.ErrCodeProtocol, false)
+			return err
 		}
 		// RFC 9113 Section 8.1: informational responses precede the final one.
 		if resp.StatusCode/100 == 1 {

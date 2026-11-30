@@ -45,6 +45,7 @@ func (e StreamError) Is(err error) bool {
 var (
 	ErrStreamCancelled = StreamError{"stream cancelled by context", 0, nil}
 	ErrStreamClosed    = StreamError{"stream closed", 0, nil}
+	ErrContentLength   = StreamError{"content-length does not match the received data", 0, nil}
 	ErrStreamReset     = StreamError{"stream already been reset", 0, nil}
 	ErrReqBodyTooLong  = StreamError{"internal: request body larger than specified content length", 0, nil}
 	ErrReqBodyRead     = StreamError{"internal: request body read error", 0, nil}

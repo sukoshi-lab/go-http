@@ -135,7 +135,7 @@ func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Res
 		c.Release(true)
 		return err
 	}
-	s := &Stream{Conn: c, st: st, slot: c.slot, resp: resp}
+	s := &Stream{Conn: c, st: st, slot: c.slot, resp: resp, reqMethod: req.Method}
 	c.slot = nil
 	if err := s.do(ctx, req, resp); err != nil {
 		s.finish()

@@ -54,3 +54,37 @@ func TestWriteRequestFields(t *testing.T) {
 		}
 	}
 }
+
+func TestResponseHeader(t *testing.T) {
+	cases := []struct {
+		name    string
+		fields  [][2]string
+		wantErr bool
+	}{
+		{"ok", [][2]string{{":status", "200"}, {"content-length", "2"}}, false},
+		{"missing status", [][2]string{{"x-a", "b"}}, true},
+		{"duplicate status", [][2]string{{":status", "200"}, {":status", "200"}}, true},
+		{"pseudo after regular", [][2]string{{"x-a", "b"}, {":status", "200"}}, true},
+		{"uppercase name", [][2]string{{":status", "200"}, {"X-A", "b"}}, true},
+		{"connection field", [][2]string{{":status", "200"}, {"connection", "close"}}, true},
+		{"invalid value", [][2]string{{":status", "200"}, {"x-a", "a\rb"}}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{Header: http.Header{}, ContentLength: -1}
+			var dec ResponseHeader
+			var err error
+			for _, f := range tc.fields {
+				if err = dec.Field(f[0], f[1], resp); err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = dec.Done()
+			}
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

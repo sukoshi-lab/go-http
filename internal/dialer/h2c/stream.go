@@ -38,8 +38,12 @@ type Stream struct {
 	chanHeaders chan *http2.MetaHeadersFrame
 	buf         *streamBuffer // frame read loop appends, caller reads
 
-	resp     *http.Response
-	dataSeen bool // frame read loop only
+	resp        *http.Response
+	reqMethod   string
+	readLen     int64
+	checked     bool
+	headersSeen bool // frame read loop only
+	dataSeen    bool // frame read loop only
 
 	stateMu sync.Mutex
 	rstOnce sync.Once
@@ -103,9 +107,33 @@ func (s *Stream) remoteClose() {
 func (s *Stream) Read(p []byte) (int, error) {
 	n, err := s.buf.Read(p)
 	if n > 0 {
+		s.readLen += int64(n)
 		s.consume(uint32(n))
 	}
+	if err == io.EOF && !s.checked {
+		s.checked = true
+		if !s.contentLengthOK() {
+			return n, errs.ErrContentLength.Stream(s.streamID)
+		}
+	}
 	return n, err
+}
+
+// contentLengthOK checks the received body against the content-length header
+// (RFC 9113 Section 8.1.1). Messages defined to have no content are exempt.
+func (s *Stream) contentLengthOK() bool {
+	if s.resp == nil || s.resp.ContentLength < 0 {
+		return true
+	}
+	switch {
+	case s.reqMethod == "HEAD":
+		return true
+	case s.resp.StatusCode/100 == 1, s.resp.StatusCode == 204, s.resp.StatusCode == 304:
+		return true
+	case s.reqMethod == "CONNECT" && s.resp.StatusCode/100 == 2:
+		return true
+	}
+	return s.readLen == s.resp.ContentLength
 }
 
 // consume returns flow-control credit for data the caller read.

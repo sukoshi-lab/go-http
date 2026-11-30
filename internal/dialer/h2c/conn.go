@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/sukoshi-lab/go-http/internal/dialer/h2c/controller"
+	"github.com/sukoshi-lab/go-http/internal/dialer/hdr"
 	"github.com/sukoshi-lab/go-http/internal/http"
 	"github.com/sukoshi-lab/go-http/utils/netpool"
 	"golang.org/x/net/http2"
@@ -55,11 +56,16 @@ func NewConn(c net.Conn) *Conn {
 						active.Reset(http2.ErrCodeProtocol, false)
 						return nil
 					}
+					if err := hdr.ValidField(hf.Name, hf.Value); err != nil {
+						active.Reset(http2.ErrCodeProtocol, false)
+						return nil
+					}
 					active.resp.Trailer.Add(hf.Name, hf.Value)
 				}
 				active.remoteClose()
 				return nil
 			}
+			active.headersSeen = true
 			active.chanHeaders <- frame
 			if frame.StreamEnded() {
 				active.remoteClose()
@@ -91,6 +97,12 @@ func NewConn(c net.Conn) *Conn {
 			return
 		}
 		conn.withStream(frame.StreamID, func(active *Stream) error {
+			if !active.headersSeen {
+				// RFC 9113 Section 8.1.1: DATA before the response headers is an
+				// extraneous frame.
+				active.Reset(http2.ErrCodeProtocol, false)
+				return nil
+			}
 			if !active.inflow.CheckAndPay(frame.Length) {
 				// the connection window was already paid for this frame; give
 				// it back before dropping the stream
@@ -304,6 +316,7 @@ func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Res
 		Conn:        c,
 		slot:        c.slot,
 		resp:        resp,
+		reqMethod:   req.Method,
 		buf:         newStreamBuffer(),
 		chanHeaders: make(chan *http2.MetaHeadersFrame, 1),
 		done:        make(chan struct{}),
