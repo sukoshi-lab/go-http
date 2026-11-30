@@ -32,10 +32,8 @@ type Stream struct {
 
 	slot netpool.Session // connection slot to return to the pool
 
-	// TODO: don't block receiving loop
 	chanHeaders chan *http2.MetaHeadersFrame
-	respWriter  *io.PipeWriter // http2 frame read loop write data
-	respReader  *io.PipeReader // user read data
+	buf         *streamBuffer // frame read loop appends, caller reads
 
 	rstOnce sync.Once
 
@@ -61,9 +59,24 @@ func (s *Stream) ID() uint32 {
 	return s.streamID
 }
 
-// Read reads the response body streamed from the connection.
+// Read reads the response body streamed from the connection. Credit for the
+// consumed bytes goes back to the peer as flow-control window updates.
 func (s *Stream) Read(p []byte) (int, error) {
-	return s.respReader.Read(p)
+	n, err := s.buf.Read(p)
+	if n > 0 {
+		s.consume(uint32(n))
+	}
+	return n, err
+}
+
+// consume returns flow-control credit for data the caller read.
+func (s *Stream) consume(n uint32) {
+	if inc := s.inflow.Refund(n); inc != 0 {
+		s.controller.WriteWindowUpdate(s.streamID, inc)
+	}
+	if inc := s.Conn.inflow.Refund(n); inc != 0 {
+		s.controller.WriteWindowUpdate(0, inc)
+	}
 }
 
 // Close closes the response body. A body closed before END_STREAM resets the
@@ -72,7 +85,6 @@ func (s *Stream) Close() error {
 	if s.Valid() {
 		s.Reset(http2.ErrCodeCancel, false)
 	}
-	s.respReader.Close() // unblock the frame loop if it is still writing
 	return s.CloseWithError(nil)
 }
 
@@ -84,9 +96,7 @@ func (s *Stream) CloseWithError(err error) error {
 		s.doneReason = err
 		close(s.done)
 		s.Conn.ReleaseStreamID(s)
-		if err != nil {
-			s.respWriter.CloseWithError(err)
-		}
+		s.buf.CloseWithError(err)
 		// the stream can end on its own (END_STREAM), be reset by either side,
 		// or be closed by the user; the slot goes back exactly once
 		if s.slot != nil {

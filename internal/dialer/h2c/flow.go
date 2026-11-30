@@ -1,5 +1,7 @@
 package h2c
 
+import "sync/atomic"
+
 type InflowCtrl interface {
 	ResetInitialBalance(sz uint32) bool
 	CheckAndPay(sz uint32) bool
@@ -18,44 +20,55 @@ const maxFlowControlWindow = 2<<30 - 1
 // RFC 9113 Section 6.9.2.
 const initialConnectionWindow = 65535
 
+// connWindowIncrement raises the connection receive window to the stream
+// window size (4 MiB, see the controller's initial SETTINGS).
+const connWindowIncrement = 4<<20 - initialConnectionWindow
+
 type inflow struct {
 	// RFC rfc7540 6.5.2
 	// Values above the maximum flow-control window size of 2^31-1 MUST be treated
 	// as a connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
-	remaining, queued uint32
+	//
+	// window is the receive window, kept modulo 2^32. A valid window is at
+	// most maxFlowControlWindow; a subtraction that borrows wraps the value
+	// above it, which is exactly the flow-control violation signal. A
+	// violation is fatal for the connection or stream, so there is no rollback.
+	window uint32
+	queued uint32
 }
 
 func (fm *inflow) ResetInitialBalance(sz uint32) bool {
-	// only set once for now, unless we support updating INITIAL_WINDOW_SIZE from our side
-	fm.remaining = sz
+	atomic.StoreUint32(&fm.window, sz)
 	return true
 }
 
 // received DATA and sending the data into process buffer
 func (fm *inflow) CheckAndPay(sz uint32) bool {
-	if fm.remaining < sz {
-		return false
-	}
-	fm.remaining -= sz
-	return true
+	return atomic.AddUint32(&fm.window, -sz) <= maxFlowControlWindow
 }
 
 // golang/x/net/http2 says so
 const inflowMinRefresh = 4 << 10
 
 // return the token to the sender, after buffer is consumed
+//
+// Two goroutines may refund at the same time (the caller reading the body and
+// the frame loop dropping padding). Whoever swaps the queued counter to zero
+// owns the batch and reports it; the other sees zero and reports nothing, so
+// the credit is never double counted.
 func (fm *inflow) Refund(sz uint32) uint32 {
-	fm.queued += sz
-	if fm.queued >= inflowMinRefresh {
-		windowUpd := fm.queued
-		if windowUpd > maxFlowControlWindow {
-			panic("flow control update exceeds maximum window size")
-		}
-		fm.queued = 0
-		fm.remaining += windowUpd
-		return windowUpd
+	if atomic.AddUint32(&fm.queued, sz) < inflowMinRefresh {
+		return 0
 	}
-	return 0
+	claimed := atomic.SwapUint32(&fm.queued, 0)
+	if claimed == 0 {
+		return 0
+	}
+	if claimed > maxFlowControlWindow {
+		panic("flow control update exceeds maximum window size")
+	}
+	atomic.AddUint32(&fm.window, claimed)
+	return claimed
 }
 
 type outflow struct {

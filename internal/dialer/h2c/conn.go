@@ -5,7 +5,6 @@ package h2c
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -44,8 +43,7 @@ func NewConn(c net.Conn) *Conn {
 		conn.withStream(frame.StreamID, func(active *Stream) error {
 			active.chanHeaders <- frame
 			if frame.StreamEnded() {
-				active.respWriter.Close() // no body
-				active.CloseWithError(nil)
+				active.CloseWithError(nil) // no body
 			}
 			return nil
 		})
@@ -79,29 +77,13 @@ func NewConn(c net.Conn) *Conn {
 				active.Reset(http2.ErrCodeFlowControl, false)
 				return nil
 			}
-			// both windows were paid for the entire frame, including padding;
-			// hand back what was consumed so the peer can send more.
-			refund := func(sz uint32) {
-				if inc := conn.inflow.Refund(sz); inc != 0 {
-					ctrl.WriteWindowUpdate(0, inc)
-				}
-				if inc := active.inflow.Refund(sz); inc != 0 {
-					ctrl.WriteWindowUpdate(frame.StreamID, inc)
-				}
-			}
-			refund(pad)
-			read := 0
-			for read != len(data) {
-				n, err := active.respWriter.Write(data[read:])
-				read += n
-				refund(uint32(n))
-				if err != nil {
-					refund(uint32(len(data) - read))
-					return err
-				}
+			// padding is consumed immediately; data is credited as the caller reads
+			active.consume(pad)
+			if err := active.buf.Write(data); err != nil {
+				active.consume(uint32(len(data)))
+				return err
 			}
 			if frame.StreamEnded() {
-				active.respWriter.Close()
 				active.CloseWithError(nil)
 			}
 			return nil
@@ -254,14 +236,12 @@ func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Res
 		}
 		return ErrConnClosed
 	}
-	r, w := io.Pipe()
 	s := &Stream{
 		Conn:        c,
 		slot:        c.slot,
-		chanHeaders: make(chan *http2.MetaHeadersFrame),
+		buf:         newStreamBuffer(),
+		chanHeaders: make(chan *http2.MetaHeadersFrame, 1),
 		done:        make(chan struct{}),
-
-		respReader: r, respWriter: w,
 
 		inflow: &inflow{}, outflow: &outflow{},
 	}
