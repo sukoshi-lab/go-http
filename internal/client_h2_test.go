@@ -1,11 +1,14 @@
 package internal_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
-	"fmt"
+	"io"
+	"net"
 	nethttp "net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sukoshi-lab/go-http/internal"
@@ -14,11 +17,17 @@ import (
 )
 
 func TestClientHTTP2(t *testing.T) {
+	const want = "hello from h2"
 	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("server received %s, want HTTP/2", r.Proto)
+		}
 		w.WriteHeader(200)
+		io.WriteString(w, want)
 	}))
 	server.EnableHTTP2 = true
 	server.StartTLS()
+	defer server.Close()
 
 	client := &internal.Client{}
 	client.UseCoreDialer(func(cd *dialer.CoreDialer) dialer.Dialer {
@@ -26,7 +35,71 @@ func TestClientHTTP2(t *testing.T) {
 		cd.TLSConfig.RootCAs.AddCert(server.Certificate())
 		return cd
 	})
-	fmt.Println(client.CtxDo(context.Background(), &http.Request{
+
+	resp, err := client.CtxDo(context.Background(), &http.Request{
 		Method: "GET", URL: server.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.Proto != "HTTP/2.0" {
+		t.Errorf("response protocol is %q, want HTTP/2.0", resp.Proto)
+	}
+	if resp.StatusCode != 200 {
+		t.Errorf("status code is %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != want {
+		t.Errorf("body is %q, want %q", body, want)
+	}
+}
+
+// TestClientHTTP2LargeBody reads a body larger than the initial stream window
+// (so the peer must wait for WINDOW_UPDATE) and checks that sequential
+// requests reuse the pooled connection.
+func TestClientHTTP2LargeBody(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789abcdef"), 320*1024) // 5 MiB
+	var conns int32
+	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		w.WriteHeader(200)
+		w.Write(body)
 	}))
+	server.EnableHTTP2 = true
+	server.Config.ConnState = func(_ net.Conn, state nethttp.ConnState) {
+		if state == nethttp.StateNew {
+			atomic.AddInt32(&conns, 1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+
+	client := &internal.Client{}
+	client.UseCoreDialer(func(cd *dialer.CoreDialer) dialer.Dialer {
+		cd.TLSConfig.RootCAs, _ = x509.SystemCertPool()
+		cd.TLSConfig.RootCAs.AddCert(server.Certificate())
+		return cd
+	})
+
+	for i := 0; i < 2; i++ {
+		resp, err := client.CtxDo(context.Background(), &http.Request{Method: "GET", URL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		if len(got) != len(body) {
+			t.Fatalf("request %d: read %d bytes, want %d", i, len(got), len(body))
+		}
+	}
+	if n := atomic.LoadInt32(&conns); n != 1 {
+		t.Errorf("opened %d connections for 2 sequential requests, want 1", n)
+	}
 }
