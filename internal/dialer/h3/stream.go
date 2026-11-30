@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 
 	"github.com/quic-go/qpack"
@@ -30,6 +31,7 @@ type Stream struct {
 	st    *quic.Stream
 	slot  netpool.Session
 	state uint32
+	resp  *http.Response
 	body  *bodyReader
 }
 
@@ -77,6 +79,23 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 			if rerr != nil {
 				return rerr
 			}
+		}
+	}
+	if len(req.Trailer) > 0 {
+		var trailer bytes.Buffer
+		tenc := qpack.NewEncoder(&trailer)
+		for k, v := range req.Trailer {
+			for _, v := range v {
+				if err := tenc.WriteField(qpack.HeaderField{Name: strings.ToLower(k), Value: v}); err != nil {
+					return err
+				}
+			}
+		}
+		if err := tenc.Close(); err != nil {
+			return err
+		}
+		if err := writeFrame(s.st, frameHeaders, trailer.Bytes()); err != nil {
+			return err
 		}
 	}
 	if err := s.st.Flush(); err != nil {
@@ -176,6 +195,38 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 				return 0, io.EOF
 			}
 			return 0, err
+		}
+		if typ == frameHeaders {
+			// trailing header block
+			if length > maxFieldSectionSize {
+				b.finish()
+				return 0, errors.New("h3: trailer section too large")
+			}
+			block := make([]byte, length)
+			if _, err := io.ReadFull(b.s.st, block); err != nil {
+				b.finish()
+				return 0, err
+			}
+			if b.s.resp.Trailer == nil {
+				b.s.resp.Trailer = make(http.Header)
+			}
+			next := qpack.NewDecoder().Decode(block)
+			for {
+				hf, err := next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					b.finish()
+					return 0, err
+				}
+				if len(hf.Name) > 0 && hf.Name[0] == ':' {
+					b.finish()
+					return 0, errors.New("h3: pseudo-header in trailers")
+				}
+				b.s.resp.Trailer.Add(hf.Name, hf.Value)
+			}
+			continue
 		}
 		if typ != frameData {
 			if err := discard(b.s.st, length); err != nil {

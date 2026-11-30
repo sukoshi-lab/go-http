@@ -36,14 +36,14 @@ func TestWriteRequestFields(t *testing.T) {
 		":scheme":    "https",
 		":path":      "/path?q=1",
 		"TE":         "trailers",
-		"X-Test":     "v",
+		"x-test":     "v",
 	}
 	for k, v := range want {
 		if fields[k] != v {
 			t.Errorf("field %q = %q, want %q", k, fields[k], v)
 		}
 	}
-	for _, k := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Upgrade", "Proxy-Connection"} {
+	for _, k := range []string{"connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"} {
 		if _, ok := fields[k]; ok {
 			t.Errorf("connection-specific field %q was sent", k)
 		}

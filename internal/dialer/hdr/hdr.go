@@ -37,12 +37,21 @@ func WriteRequestFields(req *http.PreparedRequest, hasBody bool, f func(k, v str
 			}
 			continue
 		}
+		// RFC 9113 Section 8.2.1: field names are lowercase in HTTP/2 and HTTP/3.
 		for _, v := range v {
-			f(k, v)
+			f(strings.ToLower(k), v)
 		}
 	}
 	if hasBody && req.ContentLength != -1 {
 		f("content-length", strconv.FormatInt(req.ContentLength, 10))
+	}
+	if len(req.Trailer) > 0 {
+		// announce the trailer fields (RFC 9110 Section 6.5.1)
+		names := make([]string, 0, len(req.Trailer))
+		for k := range req.Trailer {
+			names = append(names, strings.ToLower(k))
+		}
+		f("trailer", strings.Join(names, ", "))
 	}
 }
 

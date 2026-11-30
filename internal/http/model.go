@@ -11,10 +11,11 @@ import (
 // proxies, context, response, connection info and "Close". it should
 // be handled instead by [Dialer]s.
 type Request struct {
-	Method string
-	URL    string
-	Body   interface{}
-	Header http.Header
+	Method  string
+	URL     string
+	Body    interface{}
+	Header  http.Header
+	Trailer http.Header // sent after the body
 }
 
 type Response struct {
@@ -25,6 +26,7 @@ type Response struct {
 
 	ContentLength    int64
 	TransferEncoding string
+	Trailer          http.Header // received after the body
 
 	Body io.ReadCloser
 }

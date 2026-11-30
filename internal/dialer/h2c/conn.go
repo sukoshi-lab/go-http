@@ -45,9 +45,24 @@ func NewConn(c net.Conn) *Conn {
 			return
 		}
 		conn.withStream(frame.StreamID, func(active *Stream) error {
+			if active.dataSeen {
+				// trailing header block (RFC 9113 Section 8.1)
+				if active.resp.Trailer == nil {
+					active.resp.Trailer = make(http.Header)
+				}
+				for _, hf := range frame.Fields {
+					if len(hf.Name) > 0 && hf.Name[0] == ':' {
+						active.Reset(http2.ErrCodeProtocol, false)
+						return nil
+					}
+					active.resp.Trailer.Add(hf.Name, hf.Value)
+				}
+				active.remoteClose()
+				return nil
+			}
 			active.chanHeaders <- frame
 			if frame.StreamEnded() {
-				active.CloseWithError(nil) // no body
+				active.remoteClose()
 			}
 			return nil
 		})
@@ -85,6 +100,7 @@ func NewConn(c net.Conn) *Conn {
 				active.Reset(http2.ErrCodeFlowControl, false)
 				return nil
 			}
+			active.dataSeen = true
 			// padding is consumed immediately; data is credited as the caller reads
 			active.consume(pad)
 			if err := active.buf.Write(data); err != nil {
@@ -92,7 +108,7 @@ func NewConn(c net.Conn) *Conn {
 				return err
 			}
 			if frame.StreamEnded() {
-				active.CloseWithError(nil)
+				active.remoteClose()
 			}
 			return nil
 		})
@@ -287,6 +303,7 @@ func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Res
 	s := &Stream{
 		Conn:        c,
 		slot:        c.slot,
+		resp:        resp,
 		buf:         newStreamBuffer(),
 		chanHeaders: make(chan *http2.MetaHeadersFrame, 1),
 		done:        make(chan struct{}),

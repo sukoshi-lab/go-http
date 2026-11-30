@@ -3,6 +3,7 @@ package h2c
 import (
 	"context"
 	"errors"
+	"strings"
 
 	errs "github.com/sukoshi-lab/go-http/internal/dialer/h2c/errors"
 	"github.com/sukoshi-lab/go-http/internal/dialer/hdr"
@@ -59,6 +60,8 @@ func (s *Stream) writeRequest(ctx context.Context, req *http.PreparedRequest) er
 		}
 	}()
 
+	hasTrailer := len(req.Trailer) > 0
+
 	streamID, writtenHeaders, err := s.Conn.AssignStreamID(ctx, s)
 	if err != nil {
 		return err
@@ -67,12 +70,20 @@ func (s *Stream) writeRequest(ctx context.Context, req *http.PreparedRequest) er
 	go func() {
 		err := s.WriteHeaders(ctx, func(f func(k, v string)) {
 			hdr.WriteRequestFields(req, hasBody, f)
-		}, !hasBody /* && request has no trailers */)
+		}, !hasBody && !hasTrailer)
 		writtenHeaders() // the next request may start writing its headers
 		if err == nil && hasBody {
-			err = s.WriteRequestBody(ctx, body, req.ContentLength, true)
+			err = s.WriteRequestBody(ctx, body, req.ContentLength, !hasTrailer)
 		}
-		// TODO: trailers support
+		if err == nil && hasTrailer {
+			err = s.WriteHeaders(ctx, func(f func(k, v string)) {
+				for k, v := range req.Trailer {
+					for _, v := range v {
+						f(strings.ToLower(k), v)
+					}
+				}
+			}, true)
+		}
 		errCh <- err
 	}()
 
@@ -80,6 +91,9 @@ func (s *Stream) writeRequest(ctx context.Context, req *http.PreparedRequest) er
 	case err = <-errCh:
 	case <-ctx.Done():
 		err = errs.ErrStreamCancelled.Stream(streamID)
+	}
+	if err == nil {
+		s.localClose()
 	}
 	return err
 }

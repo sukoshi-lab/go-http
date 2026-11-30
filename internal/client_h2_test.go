@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sukoshi-lab/go-http/internal"
 	"github.com/sukoshi-lab/go-http/internal/dialer"
@@ -144,5 +145,62 @@ func TestClientHTTP2Informational(t *testing.T) {
 	}
 	if string(body) != "final" {
 		t.Errorf("body = %q", body)
+	}
+}
+
+func TestClientHTTP2ResponseTrailer(t *testing.T) {
+	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		w.Header().Set("Trailer", "X-Trailer")
+		w.WriteHeader(200)
+		io.WriteString(w, "body")
+		w.Header().Set("X-Trailer", "value")
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	resp, err := h2ClientFor(t, server).CtxDo(context.Background(), &http.Request{Method: "GET", URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(body) != "body" {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	if got := resp.Trailer.Get("X-Trailer"); got != "value" {
+		t.Errorf("trailer = %q, want value", got)
+	}
+}
+
+func TestClientHTTP2RequestTrailer(t *testing.T) {
+	got := make(chan string, 1)
+	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		io.ReadAll(r.Body)
+		got <- r.Trailer.Get("X-Req-Trailer")
+		w.WriteHeader(200)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	resp, err := h2ClientFor(t, server).CtxDo(context.Background(), &http.Request{
+		Method:  "POST",
+		URL:     server.URL,
+		Body:    "request body",
+		Trailer: http.Header{"X-Req-Trailer": {"v"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	select {
+	case v := <-got:
+		if v != "v" {
+			t.Errorf("server saw trailer %q, want v", v)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not receive the request trailer")
 	}
 }

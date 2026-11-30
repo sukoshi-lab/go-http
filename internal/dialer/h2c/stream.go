@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	errs "github.com/sukoshi-lab/go-http/internal/dialer/h2c/errors"
+	"github.com/sukoshi-lab/go-http/internal/http"
 	"github.com/sukoshi-lab/go-http/utils/netpool"
 	"golang.org/x/net/http2"
 )
@@ -19,6 +20,8 @@ type streamState uint32
 const (
 	streamStateIdle streamState = iota
 	streamStateOpen
+	streamStateHalfClosedLocal  // we sent END_STREAM
+	streamStateHalfClosedRemote // the peer sent END_STREAM
 	streamStateClosed
 	streamStateReset
 )
@@ -35,6 +38,10 @@ type Stream struct {
 	chanHeaders chan *http2.MetaHeadersFrame
 	buf         *streamBuffer // frame read loop appends, caller reads
 
+	resp     *http.Response
+	dataSeen bool // frame read loop only
+
+	stateMu sync.Mutex
 	rstOnce sync.Once
 
 	doneReason error
@@ -48,7 +55,7 @@ func (s *Stream) Valid() bool {
 		return false
 	}
 	switch streamState(atomic.LoadUint32(&s.state)) {
-	case streamStateIdle, streamStateOpen:
+	case streamStateIdle, streamStateOpen, streamStateHalfClosedLocal, streamStateHalfClosedRemote:
 		return true
 	default:
 		return false
@@ -57,6 +64,38 @@ func (s *Stream) Valid() bool {
 
 func (s *Stream) ID() uint32 {
 	return s.streamID
+}
+
+// localClose records that the request ended with END_STREAM.
+func (s *Stream) localClose() {
+	s.stateMu.Lock()
+	switch streamState(atomic.LoadUint32(&s.state)) {
+	case streamStateOpen:
+		atomic.StoreUint32(&s.state, uint32(streamStateHalfClosedLocal))
+		s.stateMu.Unlock()
+		return
+	case streamStateHalfClosedRemote:
+		atomic.StoreUint32(&s.state, uint32(streamStateClosed))
+	}
+	s.stateMu.Unlock()
+	s.CloseWithError(nil)
+}
+
+// remoteClose records that the peer ended the stream. The response body ends
+// immediately; the stream itself is released once both sides are done.
+func (s *Stream) remoteClose() {
+	s.buf.CloseWithError(nil)
+	s.stateMu.Lock()
+	switch streamState(atomic.LoadUint32(&s.state)) {
+	case streamStateOpen:
+		atomic.StoreUint32(&s.state, uint32(streamStateHalfClosedRemote))
+		s.stateMu.Unlock()
+		return
+	case streamStateHalfClosedLocal:
+		atomic.StoreUint32(&s.state, uint32(streamStateClosed))
+	}
+	s.stateMu.Unlock()
+	s.CloseWithError(nil)
 }
 
 // Read reads the response body streamed from the connection. Credit for the
@@ -172,12 +211,22 @@ func (s *Stream) WriteHeaders(ctx context.Context, enumHeaders func(func(k, v st
 // TODO: maybe change this api
 func (s *Stream) ReadHeaders(ctx context.Context) (*http2.MetaHeadersFrame, error) {
 	select {
-	case <-ctx.Done():
-		return nil, errs.ErrStreamCancelled.Stream(s.streamID).Wrap(s.Reset(http2.ErrCodeCancel, false))
-	case <-s.done:
-		return nil, s.doneReason
 	case headers := <-s.chanHeaders:
 		return headers, nil
+	case <-s.done:
+		// a header block that was delivered before the stream ended wins over
+		// the close signal
+		select {
+		case headers := <-s.chanHeaders:
+			return headers, nil
+		default:
+		}
+		if s.doneReason == nil {
+			return nil, errs.ErrStreamClosed.Stream(s.streamID)
+		}
+		return nil, s.doneReason
+	case <-ctx.Done():
+		return nil, errs.ErrStreamCancelled.Stream(s.streamID).Wrap(s.Reset(http2.ErrCodeCancel, false))
 	}
 }
 
@@ -237,6 +286,10 @@ func (s *Stream) WriteRequestBody(ctx context.Context, data io.Reader, sz int64,
 			sawEOF = lastRdErr == io.EOF
 			current += uint32(l)
 			read += int64(l)
+		}
+		if sawEOF && current == 0 && !last {
+			// the body is fully written; END_STREAM comes with the trailers
+			return nil
 		}
 		w, err := s.takeOutflow(ctx, current)
 		if err != nil {

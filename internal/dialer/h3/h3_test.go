@@ -42,7 +42,7 @@ func testCert(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-func serve(t *testing.T, ep *quic.Endpoint) {
+func serve(t *testing.T, ep *quic.Endpoint, reqTrailer chan<- string) {
 	conn, err := ep.Accept(context.Background())
 	if err != nil {
 		return
@@ -56,11 +56,11 @@ func serve(t *testing.T, ep *quic.Endpoint) {
 			go io.Copy(io.Discard, st)
 			continue
 		}
-		go handleRequest(t, st)
+		go handleRequest(t, st, reqTrailer)
 	}
 }
 
-func handleRequest(t *testing.T, st *quic.Stream) {
+func handleRequest(t *testing.T, st *quic.Stream, reqTrailer chan<- string) {
 	typ, length, err := readFrameHeader(st)
 	if err != nil || typ != frameHeaders {
 		t.Errorf("server: first frame type=%d err=%v", typ, err)
@@ -84,7 +84,33 @@ func handleRequest(t *testing.T, st *quic.Stream) {
 		}
 		fields = append(fields, hf)
 	}
-	io.Copy(io.Discard, st) // request body
+	// the rest of the request: DATA frames, then optional trailers
+	for {
+		typ, length, err := readFrameHeader(st)
+		if err != nil {
+			break // FIN
+		}
+		block := make([]byte, length)
+		if _, err := io.ReadFull(st, block); err != nil {
+			break
+		}
+		if typ != frameHeaders {
+			continue
+		}
+		next := qpack.NewDecoder().Decode(block)
+		for {
+			hf, err := next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				break
+			}
+			if hf.Name == "x-req-trailer" {
+				reqTrailer <- hf.Value
+			}
+		}
+	}
 
 	var buf bytes.Buffer
 	enc := qpack.NewEncoder(&buf)
@@ -92,6 +118,12 @@ func handleRequest(t *testing.T, st *quic.Stream) {
 	enc.Close()
 	writeFrame(st, frameHeaders, buf.Bytes())
 	writeFrame(st, frameData, []byte("hello h3"))
+
+	var tb bytes.Buffer
+	tenc := qpack.NewEncoder(&tb)
+	tenc.WriteField(qpack.HeaderField{Name: "x-trailer", Value: "resp"})
+	tenc.Close()
+	writeFrame(st, frameHeaders, tb.Bytes())
 	st.Flush()
 	st.CloseWrite()
 	st.Close()
@@ -105,7 +137,8 @@ func TestClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ep.Close(context.Background())
-	go serve(t, ep)
+	reqTrailer := make(chan string, 1)
+	go serve(t, ep, reqTrailer)
 
 	pool := x509.NewCertPool()
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
@@ -127,9 +160,10 @@ func TestClient(t *testing.T) {
 	}
 
 	pr, err := (&http.Request{
-		Method: "POST",
-		URL:    "https://example.com/hello",
-		Body:   "request body",
+		Method:  "POST",
+		URL:     "https://example.com/hello",
+		Body:    "request body",
+		Trailer: http.Header{"X-Req-Trailer": {"req"}},
 	}).Prepare()
 	if err != nil {
 		t.Fatal(err)
@@ -151,5 +185,16 @@ func TestClient(t *testing.T) {
 	}
 	if string(body) != "hello h3" {
 		t.Errorf("body = %q", body)
+	}
+	if got := resp.Trailer.Get("X-Trailer"); got != "resp" {
+		t.Errorf("response trailer = %q", got)
+	}
+	select {
+	case got := <-reqTrailer:
+		if got != "req" {
+			t.Errorf("request trailer = %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("server did not receive the request trailer")
 	}
 }
