@@ -268,7 +268,14 @@ func (c *Conn) Setup(ctx context.Context) error {
 		case <-stop:
 		}
 	}()
-	return c.controller.Handshake()
+	if err := c.controller.Handshake(); err != nil {
+		return err
+	}
+	// RFC 9113 Section 6.9.2: the connection receive window starts at 65535 and
+	// only grows through WINDOW_UPDATE. Raise it to the stream window size so a
+	// single stream is not capped by the connection window.
+	c.inflow.ResetInitialBalance(initialConnectionWindow + connWindowIncrement)
+	return c.controller.WriteWindowUpdate(0, connWindowIncrement)
 }
 
 // ownsStream reports whether id is a stream this client opened. A frame for
