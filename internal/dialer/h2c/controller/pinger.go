@@ -33,7 +33,8 @@ func (p *pingMixin) init(c *Controller) {
 			return
 		}
 		if pingFrame.StreamID != 0 {
-			// GOAWAY, PROTOCOL_ERROR
+			// RFC 9113 Section 6.7: PING frames are not associated with a stream.
+			_ = c.GoAway(0, http2.ErrCodeProtocol)
 			return
 		}
 		// warn: ack ping failed

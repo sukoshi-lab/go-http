@@ -21,6 +21,22 @@ func WriteRequestFields(req *http.PreparedRequest, hasBody bool, f func(k, v str
 		f(":path", req.U.RequestURI())
 	}
 	for k, v := range req.Header {
+		switch strings.ToLower(k) {
+		case "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade":
+			// RFC 9113 Section 8.2.2 and RFC 9114 Section 4.1.2: connection-specific
+			// header fields must not be sent over HTTP/2 or HTTP/3.
+			continue
+		case "te":
+			// the only allowed value is "trailers"
+			for _, tv := range v {
+				for _, part := range strings.Split(tv, ",") {
+					if strings.EqualFold(strings.TrimSpace(part), "trailers") {
+						f(k, "trailers")
+					}
+				}
+			}
+			continue
+		}
 		for _, v := range v {
 			f(k, v)
 		}

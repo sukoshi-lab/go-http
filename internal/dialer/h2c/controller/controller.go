@@ -80,6 +80,7 @@ type Controller struct {
 
 	onAfterHandshake []func()
 	onRemoteGoAway   func(lastStreamID uint32, errCode http2.ErrCode)
+	onClose          func(error)
 }
 
 // GoAway actively sends GOAWAY to remote peer.
@@ -101,6 +102,9 @@ func (c *Controller) GoAwayDebug(lastStreamID uint32, code http2.ErrCode, debug 
 		err = c.WriteGoAway(lastStreamID, code, debug)
 		atomic.StoreUint32(&c.closing, 1)
 		c.Conn.Close()
+		if c.onClose != nil {
+			c.onClose(c.doneReason)
+		}
 	})
 	return
 }
@@ -187,11 +191,24 @@ func (c *Controller) consumer() error {
 	for atomic.LoadUint32(&c.closing) == 0 {
 		f, err := c.ReadFrame()
 		if err != nil {
+			var cerr http2.ConnectionError
+			if errors.As(err, &cerr) {
+				// RFC 9113 Section 5.4.1: report a connection error with GOAWAY
+				// and close the connection.
+				_ = c.GoAway(0, http2.ErrCode(cerr))
+			} else {
+				c.doneOnce.Do(func() {
+					c.doneReason = err
+					close(c.done)
+				})
+				atomic.StoreUint32(&c.state, uint32(StateClosed))
+				_ = c.Conn.Close()
+				if c.onClose != nil {
+					c.onClose(err)
+				}
+			}
 			return err
 		}
-		// keep things sending
-		// TODO: implement flow control
-
 		if on := c.on[f.Header().Type]; on != nil {
 			on(f)
 		}
@@ -239,4 +256,9 @@ func (c *Controller) OnAfterHandshake(cb func()) {
 
 func (c *Controller) OnRemoteGoAway(cb func(lastStreamID uint32, errCode http2.ErrCode)) {
 	c.onRemoteGoAway = cb
+}
+
+// OnClose registers a callback invoked when the connection is torn down.
+func (c *Controller) OnClose(cb func(error)) {
+	c.onClose = cb
 }

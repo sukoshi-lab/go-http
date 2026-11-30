@@ -16,6 +16,17 @@ import (
 	"github.com/sukoshi-lab/go-http/internal/http"
 )
 
+func h2ClientFor(t *testing.T, srv *httptest.Server) *internal.Client {
+	t.Helper()
+	client := &internal.Client{}
+	client.UseCoreDialer(func(cd *dialer.CoreDialer) dialer.Dialer {
+		cd.TLSConfig.RootCAs, _ = x509.SystemCertPool()
+		cd.TLSConfig.RootCAs.AddCert(srv.Certificate())
+		return cd
+	})
+	return client
+}
+
 func TestClientHTTP2(t *testing.T) {
 	const want = "hello from h2"
 	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
@@ -101,5 +112,37 @@ func TestClientHTTP2LargeBody(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&conns); n != 1 {
 		t.Errorf("opened %d connections for 2 sequential requests, want 1", n)
+	}
+}
+
+// TestClientHTTP2Informational checks that a 1xx response does not become the
+// final response (RFC 9113 Section 8.1).
+func TestClientHTTP2Informational(t *testing.T) {
+	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		w.Header().Set("Link", "</style.css>; rel=preload")
+		w.WriteHeader(103)
+		w.WriteHeader(200)
+		io.WriteString(w, "final")
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	resp, err := h2ClientFor(t, server).CtxDo(context.Background(), &http.Request{
+		Method: "GET", URL: server.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "final" {
+		t.Errorf("body = %q", body)
 	}
 }

@@ -40,6 +40,10 @@ func NewConn(c net.Conn) *Conn {
 
 	conn.condActive = sync.NewCond(&conn.muActive)
 	ctrl.OnHeader(func(frame *http2.MetaHeadersFrame) {
+		if !conn.ownsStream(frame.StreamID) {
+			conn.GoAway(http2.ErrCodeProtocol)
+			return
+		}
 		conn.withStream(frame.StreamID, func(active *Stream) error {
 			active.chanHeaders <- frame
 			if frame.StreamEnded() {
@@ -49,6 +53,10 @@ func NewConn(c net.Conn) *Conn {
 		})
 	})
 	ctrl.OnData(func(frame *http2.DataFrame) {
+		if !conn.ownsStream(frame.StreamID) {
+			conn.GoAway(http2.ErrCodeProtocol)
+			return
+		}
 		if !conn.inflow.CheckAndPay(frame.Length) {
 			conn.GoAway(http2.ErrCodeFlowControl)
 			return
@@ -90,11 +98,24 @@ func NewConn(c net.Conn) *Conn {
 		})
 	})
 	ctrl.OnStreamReset(func(frame *http2.RSTStreamFrame) {
-		if frame.ErrCode != http2.ErrCodeNo {
-			conn.withStream(frame.StreamID, func(active *Stream) error {
-				return active.Reset(frame.ErrCode, true)
-			})
+		if !conn.ownsStream(frame.StreamID) {
+			conn.GoAway(http2.ErrCodeProtocol)
+			return
 		}
+		conn.muActive.RLock()
+		active := conn.activeStreams[frame.StreamID]
+		conn.muActive.RUnlock()
+		if !active.Valid() {
+			return // closed stream: RST_STREAM is ignored
+		}
+		if frame.ErrCode == http2.ErrCodeNo {
+			active.CloseWithError(nil) // graceful close
+			return
+		}
+		active.Reset(frame.ErrCode, true)
+	})
+	ctrl.OnClose(func(err error) {
+		conn.closeStreams(err)
 	})
 	ctrl.OnRemoteGoAway(func(u uint32, err http2.ErrCode) {
 		conn.muActive.Lock()
@@ -149,6 +170,22 @@ func NewConn(c net.Conn) *Conn {
 	ctrl.OnAfterHandshake(func() {
 	})
 	ctrl.OnWindowUpdate(func(frame *http2.WindowUpdateFrame) {
+		// RFC 9113 Section 6.9: a zero increment is a stream error, and a
+		// connection error for the connection window.
+		if frame.Increment == 0 {
+			if frame.StreamID == 0 {
+				conn.GoAway(http2.ErrCodeProtocol)
+			} else if conn.ownsStream(frame.StreamID) {
+				conn.withStream(frame.StreamID, func(s *Stream) error {
+					return s.Reset(http2.ErrCodeProtocol, false)
+				})
+			}
+			return
+		}
+		if frame.StreamID != 0 && !conn.ownsStream(frame.StreamID) {
+			conn.GoAway(http2.ErrCodeProtocol) // idle stream
+			return
+		}
 		conn.condOutflow.L.Lock()
 		defer conn.condOutflow.L.Unlock()
 		if frame.StreamID == 0 {
@@ -156,12 +193,15 @@ func NewConn(c net.Conn) *Conn {
 				conn.GoAway(http2.ErrCodeFlowControl)
 			}
 		} else {
-			conn.withStream(frame.StreamID, func(s *Stream) error {
-				if !s.outflow.Refund(frame.Increment) {
-					s.Reset(http2.ErrCodeFlowControl, false)
+			conn.muActive.RLock()
+			active := conn.activeStreams[frame.StreamID]
+			conn.muActive.RUnlock()
+			if active.Valid() {
+				if !active.outflow.Refund(frame.Increment) {
+					active.Reset(http2.ErrCodeFlowControl, false)
 				}
-				return nil
-			})
+			}
+			// a closed stream's WINDOW_UPDATE is ignored (RFC 9113 Section 6.9)
 		}
 		conn.condOutflow.Broadcast()
 	})
@@ -201,6 +241,14 @@ func (c *Conn) Setup(ctx context.Context) error {
 		}
 	}()
 	return c.controller.Handshake()
+}
+
+// ownsStream reports whether id is a stream this client opened. A frame for
+// any other stream is a connection error, except for frames that the RFC says
+// to ignore on closed streams.
+func (c *Conn) ownsStream(id uint32) bool {
+	last := atomic.LoadInt32(&c.lastStreamID)
+	return id != 0 && id%2 == 1 && last >= 0 && id <= uint32(last)
 }
 
 // withStream must be executed only by frame read loop synchronously
@@ -308,7 +356,21 @@ func (c *Conn) AssignStreamID(ctx context.Context, s *Stream) (sid uint32, writt
 	return s.streamID, c.muNewStream.Unlock, nil
 }
 
+// closeStreams fails every active stream, so blocked body reads return.
+func (c *Conn) closeStreams(err error) {
+	c.muActive.Lock()
+	streams := make([]*Stream, 0, len(c.activeStreams))
+	for _, s := range c.activeStreams {
+		streams = append(streams, s)
+	}
+	c.muActive.Unlock()
+	for _, s := range streams {
+		s.CloseWithError(err)
+	}
+}
+
 func (c *Conn) Close() error {
+	c.closeStreams(ErrConnClosed)
 	return c.controller.Close()
 }
 

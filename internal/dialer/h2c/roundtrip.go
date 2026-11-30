@@ -87,17 +87,23 @@ func (s *Stream) writeRequest(ctx context.Context, req *http.PreparedRequest) er
 // readResponse reads the response header block and maps it into resp. The
 // body streams from resp.Body until the server ends the stream.
 func (s *Stream) readResponse(ctx context.Context, resp *http.Response) error {
-	frame, err := s.ReadHeaders(ctx)
-	if err != nil {
-		return err
-	}
-	resp.Header = make(http.Header)
-	for _, hf := range frame.Fields {
-		if err := hdr.ReadResponseField(hf.Name, hf.Value, resp); err != nil {
+	for {
+		frame, err := s.ReadHeaders(ctx)
+		if err != nil {
 			return err
 		}
+		resp.Header = make(http.Header)
+		for _, hf := range frame.Fields {
+			if err := hdr.ReadResponseField(hf.Name, hf.Value, resp); err != nil {
+				return err
+			}
+		}
+		// RFC 9113 Section 8.1: informational responses precede the final one.
+		if resp.StatusCode/100 == 1 {
+			continue
+		}
+		resp.Proto = "HTTP/2.0"
+		resp.Body = s
+		return nil
 	}
-	resp.Proto = "HTTP/2.0"
-	resp.Body = s
-	return nil
 }

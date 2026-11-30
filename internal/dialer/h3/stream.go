@@ -84,7 +84,6 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 	}
 	s.st.CloseWrite()
 
-	resp.Header = make(http.Header)
 	for {
 		typ, length, err := readFrameHeader(s.st)
 		if err != nil {
@@ -103,6 +102,7 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 		if _, err := io.ReadFull(s.st, block); err != nil {
 			return err
 		}
+		resp.Header = make(http.Header)
 		next := qpack.NewDecoder().Decode(block)
 		for {
 			hf, err := next()
@@ -115,6 +115,10 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 			if err := hdr.ReadResponseField(hf.Name, hf.Value, resp); err != nil {
 				return err
 			}
+		}
+		// RFC 9114 Section 4.1: informational responses precede the final one.
+		if resp.StatusCode/100 == 1 {
+			continue
 		}
 		resp.Proto = "HTTP/3.0"
 		s.body = &bodyReader{s: s}
