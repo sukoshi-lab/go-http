@@ -7,7 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/frankli0324/go-http/internal/transport/h2c/controller"
+	"github.com/sukoshi-lab/go-http/internal/transport/h2c/controller"
 	"golang.org/x/net/http2"
 )
 

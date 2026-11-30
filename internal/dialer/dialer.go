@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 
-	"github.com/frankli0324/go-http/internal/http"
-	"github.com/frankli0324/go-http/utils/netpool"
+	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/utils/netpool"
 )
 
 // Dialers handle pretty much everything related to the actual connection,

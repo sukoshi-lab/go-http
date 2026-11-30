@@ -1,7 +1,7 @@
 package dialer
 
 import (
-	"github.com/frankli0324/go-http/internal/dialer"
+	"github.com/sukoshi-lab/go-http/internal/dialer"
 )
 
 // Dialers are responsible for creating underlying streams that http requests could

@@ -8,9 +8,9 @@ import (
 	nhttp "net/http"
 	"strconv"
 
-	"github.com/frankli0324/go-http/internal/http"
-	"github.com/frankli0324/go-http/internal/transport/h2c"
-	errs "github.com/frankli0324/go-http/internal/transport/h2c/errors"
+	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/internal/transport/h2c"
+	errs "github.com/sukoshi-lab/go-http/internal/transport/h2c/errors"
 
 	"golang.org/x/net/http2"
 )

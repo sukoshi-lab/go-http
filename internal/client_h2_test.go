@@ -8,9 +8,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/frankli0324/go-http/internal"
-	"github.com/frankli0324/go-http/internal/dialer"
-	"github.com/frankli0324/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/internal"
+	"github.com/sukoshi-lab/go-http/internal/dialer"
+	"github.com/sukoshi-lab/go-http/internal/http"
 )
 
 func TestClientHTTP2(t *testing.T) {

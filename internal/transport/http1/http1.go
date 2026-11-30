@@ -12,9 +12,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/frankli0324/go-http/internal/http"
-	"github.com/frankli0324/go-http/internal/transport/chunked"
-	"github.com/frankli0324/go-http/utils/netpool"
+	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/internal/transport/chunked"
+	"github.com/sukoshi-lab/go-http/utils/netpool"
 )
 
 type Session struct {

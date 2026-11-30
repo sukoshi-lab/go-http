@@ -1,8 +1,8 @@
 package http
 
 import (
-	"github.com/frankli0324/go-http/internal"
-	"github.com/frankli0324/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/internal"
+	"github.com/sukoshi-lab/go-http/internal/http"
 )
 
 // Client provides the basic API for sending HTTP requests

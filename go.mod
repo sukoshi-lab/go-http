@@ -1,4 +1,4 @@
-module github.com/frankli0324/go-http
+module github.com/sukoshi-lab/go-http
 
 go 1.18
 

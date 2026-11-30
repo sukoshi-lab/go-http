@@ -11,8 +11,8 @@ import (
 	"net"
 	"net/url"
 
-	"github.com/frankli0324/go-http/internal/http"
-	"github.com/frankli0324/go-http/internal/transport/http1"
+	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/internal/transport/http1"
 )
 
 type ProxyConfig struct {

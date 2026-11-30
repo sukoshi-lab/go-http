@@ -3,8 +3,8 @@ package internal
 import (
 	"context"
 
-	"github.com/frankli0324/go-http/internal/dialer"
-	"github.com/frankli0324/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/internal/dialer"
+	"github.com/sukoshi-lab/go-http/internal/http"
 )
 
 type Client struct {

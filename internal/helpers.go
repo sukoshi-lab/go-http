@@ -3,8 +3,8 @@ package internal
 import (
 	"context"
 
-	"github.com/frankli0324/go-http/dialer"
-	"github.com/frankli0324/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/dialer"
+	"github.com/sukoshi-lab/go-http/internal/http"
 )
 
 // UseCoreDialer is a shortcut to [UseDialer] that unwraps the current dialer until it meets a [*CoreDialer]

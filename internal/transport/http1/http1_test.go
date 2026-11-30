@@ -8,10 +8,10 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"github.com/frankli0324/go-http/internal"
-	"github.com/frankli0324/go-http/internal/dialer"
-	"github.com/frankli0324/go-http/internal/http"
-	"github.com/frankli0324/go-http/internal/transport/http1"
+	"github.com/sukoshi-lab/go-http/internal"
+	"github.com/sukoshi-lab/go-http/internal/dialer"
+	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/internal/transport/http1"
 )
 
 type tCase struct {
