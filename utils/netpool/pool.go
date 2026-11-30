@@ -64,9 +64,16 @@ func (p *Pool) Connect(ctx context.Context, dial func(ctx context.Context) (Conn
 	}
 	c, err := dial(ctx)
 	if err != nil {
+		if p.connTicket != nil {
+			<-p.connTicket
+		}
 		return nil, err
 	}
 	if err := c.Setup(ctx); err != nil {
+		c.Close()
+		if p.connTicket != nil {
+			<-p.connTicket
+		}
 		return nil, err
 	}
 	return c.Session(ctx, &state{conn: c, p: p})

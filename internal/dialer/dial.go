@@ -3,11 +3,13 @@ package dialer
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/url"
 
+	"github.com/sukoshi-lab/go-http/internal/dialer/h2c"
+	"github.com/sukoshi-lab/go-http/internal/dialer/http1"
 	"github.com/sukoshi-lab/go-http/internal/http"
-	"github.com/sukoshi-lab/go-http/internal/transport/http1"
 	"github.com/sukoshi-lab/go-http/utils/netpool"
 )
 
@@ -76,6 +78,8 @@ func (d *CoreDialer) Dial(ctx context.Context, r *http.PreparedRequest) (http.Co
 			if err != nil {
 				return nil, err
 			}
+
+			proto := ""
 			if r.U.Scheme == "https" {
 				config := d.TLSConfig.Clone()
 				if config == nil {
@@ -88,8 +92,11 @@ func (d *CoreDialer) Dial(ctx context.Context, r *http.PreparedRequest) (http.Co
 				if err := c.HandshakeContext(ctx); err != nil {
 					return nil, err
 				}
+				proto = c.ConnectionState().NegotiatedProtocol
 				conn = wrapTLS(c, conn)
-				// TODO: bring back http2
+			}
+			if proto == "h2" {
+				return h2c.NewConn(conn), nil
 			}
 			return &http1.Conn{Conn: conn}, nil
 		},
@@ -97,7 +104,11 @@ func (d *CoreDialer) Dial(ctx context.Context, r *http.PreparedRequest) (http.Co
 	if err != nil {
 		return nil, err
 	}
-	return re.(http.Conn), nil
+	s, ok := re.(http.Conn)
+	if !ok {
+		return nil, fmt.Errorf("connection pool returned %T, which is not an http connection", re)
+	}
+	return s, nil
 }
 
 type dialKey struct {

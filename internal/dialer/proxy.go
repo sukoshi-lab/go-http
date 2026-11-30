@@ -11,8 +11,8 @@ import (
 	"net"
 	"net/url"
 
+	"github.com/sukoshi-lab/go-http/internal/dialer/http1"
 	"github.com/sukoshi-lab/go-http/internal/http"
-	"github.com/sukoshi-lab/go-http/internal/transport/http1"
 )
 
 type ProxyConfig struct {
@@ -109,14 +109,8 @@ func (d *CoreDialer) DialContextOverProxy(ctx context.Context, remote, proxy *ur
 		conn.Close()
 		return nil, err
 	}
-	session, err := c.Session(ctx, nil)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	http1Session := session.(*http1.Session)
 	resp := &http.Response{}
-	if err := http1Session.Do(ctx, connReq, resp); err != nil {
+	if err := c.Do(ctx, connReq, resp); err != nil {
 		conn.Close()
 		return nil, err
 	}
