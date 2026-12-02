@@ -18,8 +18,8 @@ import (
 
 var (
 	_ netpool.Conn    = (*Conn)(nil)
-	_ netpool.Session = (*Conn)(nil)
-	_ http.Conn       = (*Conn)(nil)
+	_ netpool.Session = (*Stream)(nil)
+	_ http.Conn       = (*Stream)(nil)
 )
 
 var (
@@ -252,8 +252,6 @@ type Conn struct {
 	condActive    *sync.Cond
 
 	muNewStream sync.Mutex // should be held when assigning a new stream ID
-
-	slot netpool.Session // pool lease for the next exchange
 }
 
 // Setup implements [netpool.Conn]: it writes the client preface, performs the
@@ -299,38 +297,34 @@ func (c *Conn) withStream(streamID uint32, f func(*Stream) error) {
 	}
 }
 
-// Session implements [netpool.Conn]: it binds the pool slot to the connection
-// and returns the connection for the caller to run an exchange on.
+// Session implements [netpool.Conn]: it returns an idle stream that holds the
+// pool slot until the exchange on it ends.
 func (c *Conn) Session(_ context.Context, slot netpool.Session) (netpool.Session, error) {
-	c.slot = slot
-	return c, nil
-}
-
-// Do runs one exchange as a new stream on the connection. The exchange state
-// lives in the stream, not on the connection.
-func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Response) error {
-	switch c.controller.State() {
-	case controller.StateNew, controller.StateHandshaking:
-		return ErrConnNotReady
-	case controller.StateDraining, controller.StateClosed:
-		c.Release(true)
-		if err := c.controller.Valid(); err != nil {
-			return err
-		}
-		return ErrConnClosed
-	}
-	s := &Stream{
+	return &Stream{
 		Conn:        c,
-		slot:        c.slot,
-		resp:        resp,
-		reqMethod:   req.Method,
+		slot:        slot,
 		buf:         newStreamBuffer(),
 		chanHeaders: make(chan *http2.MetaHeadersFrame, 1),
 		done:        make(chan struct{}),
 
 		inflow: &inflow{}, outflow: &outflow{},
+	}, nil
+}
+
+// Do runs one exchange on the stream.
+func (s *Stream) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Response) error {
+	switch s.controller.State() {
+	case controller.StateNew, controller.StateHandshaking:
+		return ErrConnNotReady
+	case controller.StateDraining, controller.StateClosed:
+		s.Release(true)
+		if err := s.controller.Valid(); err != nil {
+			return err
+		}
+		return ErrConnClosed
 	}
-	c.slot = nil
+	s.resp = resp
+	s.reqMethod = req.Method
 	if err := s.do(ctx, req, resp); err != nil {
 		return err
 	}
@@ -347,14 +341,14 @@ func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Res
 	return nil
 }
 
-// Release implements [netpool.Session] for a slot that never reached an
+// Release implements [netpool.Session] for a stream that never reached an
 // exchange.
-func (c *Conn) Release(close bool) (reused bool, err error) {
-	if c.slot == nil {
+func (s *Stream) Release(close bool) (reused bool, err error) {
+	if s.slot == nil {
 		return false, nil
 	}
-	slot := c.slot
-	c.slot = nil
+	slot := s.slot
+	s.slot = nil
 	return slot.Release(close)
 }
 

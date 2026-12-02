@@ -140,7 +140,8 @@ func TestContentLengthMismatch(t *testing.T) {
 	}
 	resp := &http.Response{}
 	done := make(chan error, 1)
-	go func() { done <- c.Do(context.Background(), pr, resp) }()
+	sess, _ := c.Session(context.Background(), nil)
+	go func() { done <- sess.(*Stream).Do(context.Background(), pr, resp) }()
 
 	srv.SetReadDeadline(time.Now().Add(5 * time.Second))
 	for {
@@ -209,7 +210,8 @@ func TestMalformedResponse(t *testing.T) {
 			}
 			resp := &http.Response{}
 			done := make(chan error, 1)
-			go func() { done <- c.Do(context.Background(), pr, resp) }()
+			sess, _ := c.Session(context.Background(), nil)
+			go func() { done <- sess.(*Stream).Do(context.Background(), pr, resp) }()
 			readRequestHeaders(t, fr, srv)
 
 			var buf bytes.Buffer
@@ -240,7 +242,8 @@ func TestDataBeforeHeaders(t *testing.T) {
 	}
 	resp := &http.Response{}
 	done := make(chan error, 1)
-	go func() { done <- c.Do(context.Background(), pr, resp) }()
+	sess, _ := c.Session(context.Background(), nil)
+	go func() { done <- sess.(*Stream).Do(context.Background(), pr, resp) }()
 	readRequestHeaders(t, fr, srv)
 
 	if err := fr.WriteData(1, false, []byte("x")); err != nil {

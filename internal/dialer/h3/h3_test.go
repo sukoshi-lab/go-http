@@ -13,11 +13,13 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/quic-go/qpack"
 	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/utils/netpool"
 	"golang.org/x/net/quic"
 )
 
@@ -181,7 +183,8 @@ func TestClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := &http.Response{}
-	if err := client.Do(context.Background(), pr, resp); err != nil {
+	sess, _ := client.Session(context.Background(), nil)
+	if err := sess.(*Stream).Do(context.Background(), pr, resp); err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
@@ -246,12 +249,78 @@ func TestContentLengthMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := &http.Response{}
-	if err := client.Do(context.Background(), pr, resp); err != nil {
+	sess, _ := client.Session(context.Background(), nil)
+	if err := sess.(*Stream).Do(context.Background(), pr, resp); err != nil {
 		t.Fatal(err)
 	}
 	_, err = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if !errors.Is(err, ErrContentLength) {
 		t.Fatalf("read error = %v, want ErrContentLength", err)
+	}
+}
+
+// TestPoolMultiplex keeps concurrent exchanges open through the pool. The
+// server accepts a single connection, so a second dialed connection would
+// never be served.
+func TestPoolMultiplex(t *testing.T) {
+	const n = 8
+	cert := testCert(t)
+	srvTLS := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h3"}}
+	ep, err := quic.Listen("udp", "127.0.0.1:0", &quic.Config{TLSConfig: srvTLS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ep.Close(context.Background())
+	go serve(t, ep, make(chan string, 1))
+
+	roots := x509.NewCertPool()
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots.AddCert(leaf)
+	cliTLS := &tls.Config{RootCAs: roots, NextProtos: []string{"h3"}, ServerName: "127.0.0.1"}
+	pool := netpool.NewPool(n, n, 0)
+	dial := func(ctx context.Context) (netpool.Conn, error) {
+		return Dial(ctx, ep.LocalAddr().String(), cliTLS)
+	}
+
+	var headers sync.WaitGroup
+	headers.Add(n)
+	do := func(hold bool) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, err := pool.Connect(ctx, dial)
+		if err != nil {
+			return err
+		}
+		pr, err := (&http.Request{Method: "GET", URL: "https://example.com/hello"}).Prepare()
+		if err != nil {
+			return err
+		}
+		resp := &http.Response{}
+		if err := sess.(*Stream).Do(ctx, pr, resp); err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if hold {
+			headers.Done()
+			headers.Wait()
+		}
+		_, err = io.ReadAll(resp.Body)
+		return err
+	}
+	if err := do(false); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() { errs <- do(true) }()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
 	}
 }

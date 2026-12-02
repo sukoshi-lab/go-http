@@ -31,7 +31,6 @@ type Conn struct {
 	conn *quic.Conn
 	ctrl *quic.Stream
 
-	slot  netpool.Session
 	state uint32
 }
 
@@ -110,7 +109,8 @@ func (c *Conn) handleUniStream(st *quic.Stream) {
 	}
 }
 
-// Session implements [netpool.Conn].
+// Session implements [netpool.Conn]: it returns an idle stream that holds the
+// pool slot until the exchange on it ends.
 func (c *Conn) Session(_ context.Context, slot netpool.Session) (netpool.Session, error) {
 	switch connState(atomic.LoadUint32(&c.state)) {
 	case connStateNew:
@@ -118,25 +118,23 @@ func (c *Conn) Session(_ context.Context, slot netpool.Session) (netpool.Session
 	case connStateClosed:
 		return nil, ErrConnClosed
 	}
-	c.slot = slot
-	return c, nil
+	return &Stream{Conn: c, slot: slot}, nil
 }
 
 // Do runs one exchange on a new QUIC stream.
-func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Response) error {
-	switch connState(atomic.LoadUint32(&c.state)) {
+func (s *Stream) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Response) error {
+	switch connState(atomic.LoadUint32(&s.Conn.state)) {
 	case connStateNew:
 		return ErrConnNotReady
 	case connStateClosed:
 		return ErrConnClosed
 	}
-	st, err := c.conn.NewStream(ctx)
+	st, err := s.conn.NewStream(ctx)
 	if err != nil {
-		c.Release(true)
+		s.Release(true)
 		return err
 	}
-	s := &Stream{Conn: c, st: st, slot: c.slot, resp: resp, reqMethod: req.Method}
-	c.slot = nil
+	s.st, s.resp, s.reqMethod = st, resp, req.Method
 	if err := s.do(ctx, req, resp); err != nil {
 		s.finish()
 		return err
@@ -144,14 +142,14 @@ func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Res
 	return nil
 }
 
-// Release implements [netpool.Session] for a slot that never reached an
+// Release implements [netpool.Session] for a stream that never reached an
 // exchange.
-func (c *Conn) Release(close bool) (reused bool, err error) {
-	if c.slot == nil {
+func (s *Stream) Release(close bool) (reused bool, err error) {
+	if s.slot == nil {
 		return false, nil
 	}
-	slot := c.slot
-	c.slot = nil
+	slot := s.slot
+	s.slot = nil
 	return slot.Release(close)
 }
 

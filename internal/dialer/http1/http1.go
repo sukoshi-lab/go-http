@@ -57,9 +57,10 @@ const (
 
 var ErrSessionClosed = errors.New("http1: session closed")
 
+// Session reads and writes one exchange; the connection keeps the pool slot
+// and its own state.
 type Session struct {
-	Sess netpool.Session // could be nil if connection is not a session, e.g. proxy dial
-	c    *Conn
+	c *Conn
 
 	req  *http.PreparedRequest
 	resp *http.Response
@@ -92,17 +93,23 @@ func (s *Session) do(ctx context.Context, req *http.PreparedRequest, resp *http.
 			return ctx.Err()
 		}
 	case <-ctx.Done():
-		s.Release(true)
+		s.c.Release(true)
 		return ctx.Err()
 	}
 }
 
-// close stops the context watcher started by [Conn.Do].
-func (s *Session) close() {
+// close ends the session and reports whether this call ended it. The context
+// watcher started by [Conn.Do] races the body owner here: the loser leaves
+// the connection to the winner.
+func (s *Session) close() (ended bool) {
 	if s.closed == nil {
-		return
+		return true
 	}
-	s.closeOnce.Do(func() { close(s.closed) })
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		ended = true
+	})
+	return
 }
 
 // writeRequest writes the request to the connection.
@@ -203,33 +210,14 @@ func (s *Session) ReadRaw(buf []byte) (read int, err error) {
 	return read + n, err
 }
 
-// Release returns the connection slot to the pool. The write and read loops
-// use it when an exchange fails before its body is handed to the caller.
-func (s *Session) Release(close bool) (reused bool, err error) {
-	s.close()
-	atomic.StoreUint32(&s.state, uint32(sessionStateClosed))
-	if s.Sess == nil {
-		return
-	}
-	reused, err = s.Sess.Release(close)
-	s.Sess = nil
-	return
-}
-
-// implements ReadCloser
+// Close implements io.Closer for the response body and ends the exchange.
 func (s *Session) Close() (err error) {
-	s.close()
-	atomic.StoreUint32(&s.state, uint32(sessionStateClosed))
-	if s.Sess != nil {
-		if s.needClose {
-			atomic.StoreUint32(&s.c.state, uint32(connStateClosed))
-		} else {
-			atomic.StoreUint32(&s.c.state, uint32(connStateIdle))
-		}
-		s.Sess.Release(s.needClose)
-		s.Sess = nil
+	if sessionState(atomic.SwapUint32(&s.state, uint32(sessionStateClosed))) == sessionStateClosed {
+		return nil
 	}
-	if s.needClose {
+	ended := s.close() // false: canceled, the connection is already closed
+	s.c.Release(s.needClose || !ended)
+	if s.needClose && ended {
 		err = s.c.Close()
 	}
 	return
@@ -242,17 +230,22 @@ type Conn struct {
 	wloop, rloop chan *Session
 	werr, rerr   error
 
-	slot  netpool.Session // pool lease for the next exchange
+	slot  netpool.Session // pool lease, held until the exchange ends
 	state uint32
 }
 
-// Session implements [netpool.Conn]: it binds the pool slot to the connection
-// and returns the connection for the caller to run an exchange on.
+// Session implements [netpool.Conn]: it claims the idle connection for one
+// exchange and returns the connection for the caller to run it on.
 func (c *Conn) Session(_ context.Context, slot netpool.Session) (netpool.Session, error) {
 	switch connState(atomic.LoadUint32(&c.state)) {
 	case connStateIdle:
+		if !atomic.CompareAndSwapUint32(&c.state, uint32(connStateIdle), uint32(connStateActive)) {
+			return nil, ErrConnBusy
+		}
 		c.slot = slot
 		return c, nil
+	case connStateActive:
+		return nil, ErrConnBusy
 	case connStateBroken:
 		return nil, ErrConnBroken
 	default:
@@ -260,23 +253,10 @@ func (c *Conn) Session(_ context.Context, slot netpool.Session) (netpool.Session
 	}
 }
 
-// Do runs one exchange on the connection. The exchange state lives in the
-// session created here, not on the connection.
+// Do runs the exchange on the claimed connection. The exchange's reads and
+// writes live in the session created here.
 func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Response) error {
-	switch connState(atomic.LoadUint32(&c.state)) {
-	case connStateIdle:
-		if !atomic.CompareAndSwapUint32(&c.state, uint32(connStateIdle), uint32(connStateActive)) {
-			return ErrConnBusy
-		}
-	case connStateActive:
-		return ErrConnBusy
-	case connStateBroken:
-		return ErrConnBroken
-	default:
-		return ErrConnClosed
-	}
-	s := &Session{c: c, Sess: c.slot}
-	c.slot = nil
+	s := &Session{c: c}
 	if err := s.do(ctx, req, resp); err != nil {
 		return err
 	}
@@ -284,7 +264,9 @@ func (c *Conn) Do(ctx context.Context, req *http.PreparedRequest, resp *http.Res
 	go func() {
 		select {
 		case <-ctx.Done():
-			c.Close()
+			if s.close() {
+				c.Close()
+			}
 		case <-s.closed:
 		}
 	}()
@@ -297,14 +279,17 @@ func (c *Conn) Close() error {
 	return c.Conn.Close()
 }
 
-// Release implements [netpool.Session] for a slot that never reached an
-// exchange.
+// Release implements [netpool.Session]: it ends the claim and returns the
+// slot to the pool. close retires the connection.
 func (c *Conn) Release(close bool) (reused bool, err error) {
-	if c.slot == nil {
+	slot := c.slot
+	c.slot = nil // before the connection turns idle and can be claimed again
+	if !close {
+		atomic.CompareAndSwapUint32(&c.state, uint32(connStateActive), uint32(connStateIdle))
+	}
+	if slot == nil {
 		return false, nil
 	}
-	slot := c.slot
-	c.slot = nil
 	return slot.Release(close)
 }
 
@@ -330,7 +315,7 @@ func (c *Conn) Setup(_ context.Context) error {
 				if err != nil {
 					atomic.StoreUint32(&c.state, uint32(connStateBroken))
 					c.werr = err
-					s.Release(true)
+					c.Release(true)
 					s.doneCh <- err
 					return
 				}
@@ -355,7 +340,7 @@ func (c *Conn) Setup(_ context.Context) error {
 				if err != nil {
 					atomic.StoreUint32(&c.state, uint32(connStateBroken))
 					c.rerr = err
-					s.Release(true)
+					c.Release(true)
 				} else {
 					atomic.StoreUint32(&s.state, uint32(sessionStateBody))
 				}

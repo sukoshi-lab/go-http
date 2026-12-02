@@ -109,6 +109,10 @@ func (d *CoreDialer) DialContextOverProxy(ctx context.Context, remote, proxy *ur
 		conn.Close()
 		return nil, err
 	}
+	if _, err := c.Session(ctx, nil); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	resp := &http.Response{}
 	if err := c.Do(ctx, connReq, resp); err != nil {
 		conn.Close()

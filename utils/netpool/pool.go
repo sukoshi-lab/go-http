@@ -2,11 +2,14 @@ package netpool
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
 type Conn interface {
 	Setup(context.Context) error
+	// Session leases the connection for one exchange, or fails if the
+	// connection cannot take another one now.
 	Session(context.Context, Session) (Session, error)
 	Close() error // called by netpool
 }
@@ -16,6 +19,7 @@ type Session interface {
 }
 
 type Pool struct {
+	mu              sync.Mutex // guards the fields of state
 	connTicket      chan interface{}
 	idleTicket      chan *state
 	maxIdleDuration time.Duration
@@ -29,38 +33,50 @@ func NewPool(maxIdle, maxConn uint, maxIdleDuration time.Duration) (p *Pool) {
 	return
 }
 
-func (p *Pool) tryGetConn() (got *state, ok bool) { // true for got conn, false for need new connection
+// tryGetConn leases a queued connection, or takes a connTicket for a new one.
+// Taking a connection off idleTicket and queueing it again happen under p.mu,
+// so a multiplexed connection is never missed while it is being leased.
+func (p *Pool) tryGetConn(ctx context.Context) (Session, bool) { // true for got session, false for need new connection
+	p.mu.Lock()
 	for {
+		var c *state
 		select {
-		case c := <-p.idleTicket:
-			if p.maxIdleDuration != 0 && time.Since(c.LastIdle) > p.maxIdleDuration {
-				c.Close()
-			} else if c.Available() {
-				return c, true
-			}
-			continue
+		case c = <-p.idleTicket:
 		default:
-		}
-		if p.connTicket != nil {
+			if p.connTicket == nil {
+				p.mu.Unlock()
+				return nil, false
+			}
 			select {
-			case c := <-p.idleTicket:
-				if p.maxIdleDuration != 0 && time.Since(c.LastIdle) > p.maxIdleDuration {
-					c.Close()
-				} else if c.Available() {
-					return c, true
-				}
-				continue
+			case p.connTicket <- nil:
+				p.mu.Unlock()
+				return nil, false
+			default:
+			}
+			p.mu.Unlock()
+			select {
+			case c = <-p.idleTicket:
+				p.mu.Lock()
 			case p.connTicket <- nil:
 				return nil, false
 			}
 		}
-		return
+		sess, dead := c.lease(ctx)
+		if sess != nil {
+			p.mu.Unlock()
+			return sess, true
+		}
+		if dead {
+			p.mu.Unlock()
+			c.Close()
+			p.mu.Lock()
+		}
 	}
 }
 
 func (p *Pool) Connect(ctx context.Context, dial func(ctx context.Context) (Conn, error)) (Session, error) {
-	if got, ok := p.tryGetConn(); ok {
-		return got.conn.Session(ctx, got)
+	if sess, ok := p.tryGetConn(ctx); ok {
+		return sess, nil
 	}
 	c, err := dial(ctx)
 	if err != nil {
@@ -76,5 +92,14 @@ func (p *Pool) Connect(ctx context.Context, dial func(ctx context.Context) (Conn
 		}
 		return nil, err
 	}
-	return c.Session(ctx, &state{conn: c, p: p})
+	s := &state{conn: c, p: p, active: 1}
+	sess, err := c.Session(ctx, &lease{s: s})
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	p.mu.Lock()
+	s.enqueue()
+	p.mu.Unlock()
+	return sess, nil
 }

@@ -4,14 +4,18 @@ import (
 	"context"
 	"io"
 	"net"
+	nethttp "net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/sukoshi-lab/go-http/internal"
 	"github.com/sukoshi-lab/go-http/internal/dialer"
 	"github.com/sukoshi-lab/go-http/internal/dialer/http1"
 	"github.com/sukoshi-lab/go-http/internal/http"
+	"github.com/sukoshi-lab/go-http/utils/netpool"
 )
 
 type tCase struct {
@@ -90,6 +94,9 @@ func (t *TestDialer) Dial(ctx context.Context, r *http.PreparedRequest) (http.Co
 	if err := conn.Setup(ctx); err != nil {
 		return nil, err
 	}
+	if _, err := conn.Session(ctx, nil); err != nil {
+		return nil, err
+	}
 	return conn, nil
 }
 
@@ -119,4 +126,52 @@ func SendSingleRequest(t *testing.T, req *http.Request) io.Reader {
 		resp.Body.Close()
 	}()
 	return readRequest
+}
+
+// TestCancelAfterBodyClose cancels each request right after closing its body,
+// while the next request waits for the single pooled connection. The
+// cancellation must not close the connection the next request now holds.
+func TestCancelAfterBodyClose(t *testing.T) {
+	const n = 8
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		time.Sleep(10 * time.Millisecond) // queue the other requests on the pool
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	dial := func(ctx context.Context) (netpool.Conn, error) {
+		c, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return &http1.Conn{Conn: c}, nil
+	}
+	pool := netpool.NewPool(n, 1, 0)
+	do := func() error {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sess, err := pool.Connect(ctx, dial)
+		if err != nil {
+			return err
+		}
+		pr, err := (&http.Request{Method: "GET", URL: srv.URL}).Prepare()
+		if err != nil {
+			return err
+		}
+		resp := &http.Response{}
+		if err := sess.(*http1.Conn).Do(ctx, pr, resp); err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+		return err
+	}
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() { errs <- do() }()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
 }

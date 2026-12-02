@@ -8,6 +8,7 @@ import (
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,5 +203,58 @@ func TestClientHTTP2RequestTrailer(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not receive the request trailer")
+	}
+}
+
+// TestClientHTTP2Multiplex holds concurrent requests open on the server at the
+// same time and checks that they share one connection.
+func TestClientHTTP2Multiplex(t *testing.T) {
+	const n = 8
+	var inflight sync.WaitGroup
+	inflight.Add(n + 1) // the warm-up request passes the barrier alone
+	var mu sync.Mutex
+	addrs := map[string]bool{}
+	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		mu.Lock()
+		addrs[r.RemoteAddr] = true
+		mu.Unlock()
+		if r.URL.Path == "/warm" {
+			inflight.Done()
+		} else {
+			inflight.Done()
+			inflight.Wait()
+		}
+		io.WriteString(w, "ok")
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	client := h2ClientFor(t, server)
+
+	do := func(path string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := client.CtxDo(ctx, &http.Request{Method: "GET", URL: server.URL + path})
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+		return err
+	}
+	if err := do("/warm"); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() { errs <- do("/") }()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(addrs) != 1 {
+		t.Errorf("requests used %d connections, want 1", len(addrs))
 	}
 }

@@ -51,7 +51,8 @@ func benchmarkH3(b *testing.B, path string) {
 			b.Fatal(err)
 		}
 		resp := &http.Response{}
-		if err := client.Do(ctx, pr, resp); err != nil {
+		sess, _ := client.Session(ctx, nil)
+		if err := sess.(*Stream).Do(ctx, pr, resp); err != nil {
 			b.Fatal(err)
 		}
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
