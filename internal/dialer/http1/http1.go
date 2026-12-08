@@ -40,7 +40,7 @@ const (
 var (
 	ErrConnClosed = errors.New("http1: connection closed")
 	ErrConnBroken = errors.New("http1: connection broken")
-	ErrConnBusy   = errors.New("http1: connection busy")
+	ErrConnBusy   = fmt.Errorf("http1: %w", http.ErrConnBusy)
 )
 
 // Session states. A session is created for one exchange, written, read, then

@@ -8,6 +8,7 @@ import (
 	"net"
 	nethttp "net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -256,5 +257,102 @@ func TestClientHTTP2Multiplex(t *testing.T) {
 	}
 	if len(addrs) != 1 {
 		t.Errorf("requests used %d connections, want 1", len(addrs))
+	}
+}
+
+// TestClientHTTP2MaxConcurrentStreams checks that a request beyond the peer's
+// SETTINGS_MAX_CONCURRENT_STREAMS opens another connection instead of waiting
+// for a stream on the busy one.
+func TestClientHTTP2MaxConcurrentStreams(t *testing.T) {
+	const n = 2
+	var inflight sync.WaitGroup
+	inflight.Add(n)
+	var mu sync.Mutex
+	addrs := map[string]bool{}
+	server := httptest.NewUnstartedServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		mu.Lock()
+		addrs[r.RemoteAddr] = true
+		mu.Unlock()
+		if r.URL.Path != "/warm" {
+			inflight.Done()
+			inflight.Wait()
+		}
+		io.WriteString(w, "ok")
+	}))
+	server.EnableHTTP2 = true
+	server.Config.HTTP2 = &nethttp.HTTP2Config{MaxConcurrentStreams: 1}
+	server.StartTLS()
+	defer server.Close()
+	client := h2ClientFor(t, server)
+
+	do := func(path string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := client.CtxDo(ctx, &http.Request{Method: "GET", URL: server.URL + path})
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, err = io.ReadAll(resp.Body)
+		return err
+	}
+	if err := do("/warm"); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() { errs <- do("/") }()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(addrs) != n {
+		t.Errorf("requests used %d connections, want %d", len(addrs), n)
+	}
+}
+
+type busyOnceDialer struct {
+	dials int
+}
+
+type busyConn struct{}
+
+func (busyConn) Do(context.Context, *http.PreparedRequest, *http.Response) error {
+	return http.ErrConnBusy
+}
+
+type okConn struct{}
+
+func (okConn) Do(_ context.Context, _ *http.PreparedRequest, resp *http.Response) error {
+	resp.StatusCode = 200
+	resp.Body = io.NopCloser(strings.NewReader("ok"))
+	return nil
+}
+
+func (d *busyOnceDialer) Dial(context.Context, *http.PreparedRequest) (http.Conn, error) {
+	d.dials++
+	if d.dials == 1 {
+		return busyConn{}, nil
+	}
+	return okConn{}, nil
+}
+
+func (d *busyOnceDialer) Unwrap() dialer.Dialer { return nil }
+
+// TestClientRedialOnConnBusy checks that a request refused with ErrConnBusy
+// is dialed again.
+func TestClientRedialOnConnBusy(t *testing.T) {
+	d := &busyOnceDialer{}
+	client := &internal.Client{}
+	client.UseDialer(func(dialer.Dialer) dialer.Dialer { return d })
+	resp, err := client.CtxDo(context.Background(), &http.Request{Method: "GET", URL: "https://example.com/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if d.dials != 2 {
+		t.Errorf("dialed %d times, want 2", d.dials)
 	}
 }

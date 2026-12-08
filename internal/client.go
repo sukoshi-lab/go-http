@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 
 	"github.com/sukoshi-lab/go-http/internal/dialer"
 	"github.com/sukoshi-lab/go-http/internal/http"
@@ -45,13 +46,18 @@ func (c *Client) CtxDo(ctx context.Context, req *http.Request) (resp *http.Respo
 	if dialer == nil {
 		dialer = defaultDialer
 	}
-	conn, err := dialer.Dial(ctx, pr)
-	if err != nil {
-		return nil, err
+	for {
+		var conn http.Conn
+		conn, err = dialer.Dial(ctx, pr)
+		if err != nil {
+			return nil, err
+		}
+		resp = new(http.Response)
+		err = conn.Do(ctx, pr, resp)
+		if !errors.Is(err, http.ErrConnBusy) {
+			break
+		}
 	}
-
-	resp = new(http.Response)
-	err = conn.Do(ctx, pr, resp)
 	if err != nil {
 		if resp.Body != nil {
 			resp.Body.Close()

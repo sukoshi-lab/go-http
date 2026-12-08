@@ -37,14 +37,21 @@ func (s *Stream) do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 // writeRequest writes the request as one stream: header fields first, then
 // the body as flow-controlled DATA frames.
 func (s *Stream) writeRequest(ctx context.Context, req *http.PreparedRequest) error {
+	// the body is taken only after the stream gets an ID, so a request
+	// refused with ErrConnBusy can take it again on another connection
+	streamID, writtenHeaders, err := s.Conn.AssignStreamID(s)
+	if err != nil {
+		return err
+	}
 	body, err := req.GetBody()
 	if err != nil {
+		writtenHeaders()
 		return err
 	}
 	defer body.Close() // request body is ALWAYS closed
 	hasBody := body != http.NoBody
 
-	// wake stream-capacity and flow-control waits when ctx is done
+	// wake flow-control waits when ctx is done
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -53,19 +60,12 @@ func (s *Stream) writeRequest(ctx context.Context, req *http.PreparedRequest) er
 			s.condOutflow.L.Lock()
 			s.condOutflow.Broadcast()
 			s.condOutflow.L.Unlock()
-			s.Conn.muActive.Lock()
-			s.Conn.condActive.Broadcast()
-			s.Conn.muActive.Unlock()
 		case <-stop:
 		}
 	}()
 
 	hasTrailer := len(req.Trailer) > 0
 
-	streamID, writtenHeaders, err := s.Conn.AssignStreamID(ctx, s)
-	if err != nil {
-		return err
-	}
 	errCh := make(chan error, 1)
 	go func() {
 		err := s.WriteHeaders(ctx, func(f func(k, v string)) {

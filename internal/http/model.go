@@ -2,9 +2,15 @@ package http
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 )
+
+// ErrConnBusy is returned by [Conn.Do] when the connection cannot start the
+// exchange now. Nothing of the request was sent, so it can be sent again on
+// another connection.
+var ErrConnBusy = errors.New("connection busy")
 
 // Request is an object holding minimal information a request contains.
 // it should not contain connection related information, such as

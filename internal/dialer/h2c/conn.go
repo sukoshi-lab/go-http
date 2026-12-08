@@ -5,6 +5,7 @@ package h2c
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ var (
 var (
 	ErrConnNotReady = errors.New("h2c: connection not ready")
 	ErrConnClosed   = errors.New("h2c: connection closed")
+	ErrConnBusy     = fmt.Errorf("h2c: %w", http.ErrConnBusy)
 )
 
 func NewConn(c net.Conn) *Conn {
@@ -38,8 +40,10 @@ func NewConn(c net.Conn) *Conn {
 		outflow:       &outflow{},
 	}
 	conn.condOutflow.L = &sync.Mutex{}
+	maxConcStreams, done := ctrl.UsePeerSetting(http2.SettingMaxConcurrentStreams)
+	conn.sessionQuota = int64(maxConcStreams)
+	done()
 
-	conn.condActive = sync.NewCond(&conn.muActive)
 	ctrl.OnHeader(func(frame *http2.MetaHeadersFrame) {
 		if !conn.ownsStream(frame.StreamID) {
 			conn.GoAway(http2.ErrCodeProtocol)
@@ -161,6 +165,9 @@ func NewConn(c net.Conn) *Conn {
 			return
 		}
 		done, err := ctrl.UpdatePeerSettings(sf, func(s http2.SettingID, old, new uint32) {
+			if s == http2.SettingMaxConcurrentStreams {
+				atomic.AddInt64(&conn.sessionQuota, int64(new)-int64(old))
+			}
 			if s == http2.SettingInitialWindowSize {
 				// rfc9113 6.9.2
 				conn.condOutflow.L.Lock() // no stream takes outflow while the windows move
@@ -245,6 +252,12 @@ func NewConn(c net.Conn) *Conn {
 }
 
 type Conn struct {
+	// sessionQuota is how many more streams Session may hand out: the peer's
+	// SETTINGS_MAX_CONCURRENT_STREAMS minus the streams not yet released,
+	// negative once the peer lowers it below that. Accessed atomically; the
+	// first field, so it is 64-bit aligned on 32-bit platforms.
+	sessionQuota int64
+
 	net.Conn
 
 	inflow  InflowCtrl
@@ -257,7 +270,6 @@ type Conn struct {
 
 	activeStreams map[uint32]*Stream
 	muActive      sync.RWMutex
-	condActive    *sync.Cond
 
 	muNewStream sync.Mutex // should be held when assigning a new stream ID
 }
@@ -306,8 +318,13 @@ func (c *Conn) withStream(streamID uint32, f func(*Stream) error) {
 }
 
 // Session implements [netpool.Conn]: it returns an idle stream that holds the
-// pool slot until the exchange on it ends.
+// pool slot until the exchange on it ends. It refuses with [ErrConnBusy] once
+// the peer's SETTINGS_MAX_CONCURRENT_STREAMS streams are handed out.
 func (c *Conn) Session(_ context.Context, slot netpool.Session) (netpool.Session, error) {
+	if atomic.AddInt64(&c.sessionQuota, -1) < 0 {
+		atomic.AddInt64(&c.sessionQuota, 1)
+		return nil, ErrConnBusy
+	}
 	return &Stream{
 		Conn:        c,
 		slot:        slot,
@@ -349,14 +366,14 @@ func (s *Stream) Do(ctx context.Context, req *http.PreparedRequest, resp *http.R
 	return nil
 }
 
-// Release implements [netpool.Session] for a stream that never reached an
-// exchange.
+// Release implements [netpool.Session]: it returns the pool slot once.
 func (s *Stream) Release(close bool) (reused bool, err error) {
 	if s.slot == nil {
 		return false, nil
 	}
 	slot := s.slot
 	s.slot = nil
+	atomic.AddInt64(&s.Conn.sessionQuota, 1)
 	return slot.Release(close)
 }
 
@@ -364,20 +381,19 @@ func (c *Conn) ReleaseStreamID(s *Stream) {
 	c.muActive.Lock()
 	delete(c.activeStreams, s.streamID)
 	c.muActive.Unlock()
-	c.condActive.Signal()
 }
 
-func (c *Conn) AssignStreamID(ctx context.Context, s *Stream) (sid uint32, writtenHeaders func(), err error) {
+// AssignStreamID gives s the next stream ID. Session keeps the open streams
+// under the peer's SETTINGS_MAX_CONCURRENT_STREAMS, unless the peer lowered it
+// after s was handed out; then s gets no ID and [ErrConnBusy] sends the
+// request to another connection.
+func (c *Conn) AssignStreamID(s *Stream) (sid uint32, writtenHeaders func(), err error) {
 	c.muActive.Lock()
 	maxConcStreams, done := c.controller.UsePeerSetting(http2.SettingMaxConcurrentStreams)
-	for len(c.activeStreams) >= int(maxConcStreams) {
+	if len(c.activeStreams) >= int(maxConcStreams) {
 		done()
-		if err := ctx.Err(); err != nil {
-			c.muActive.Unlock()
-			return 0, nil, err
-		}
-		c.condActive.Wait()
-		maxConcStreams, done = c.controller.UsePeerSetting(http2.SettingMaxConcurrentStreams)
+		c.muActive.Unlock()
+		return 0, nil, ErrConnBusy
 	}
 	c.muNewStream.Lock()
 	s.streamID = uint32(atomic.AddInt32(&c.lastStreamID, 2))

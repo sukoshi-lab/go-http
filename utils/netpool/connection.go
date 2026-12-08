@@ -80,9 +80,12 @@ func (l *lease) Release(close bool) (reused bool, err error) {
 	if close {
 		c.retired = true
 	}
-	if c.active == 0 && !c.retired {
-		c.LastIdle = time.Now()
-		c.retired = !c.enqueue()
+	if !c.retired {
+		if c.active == 0 {
+			c.LastIdle = time.Now()
+		}
+		// a multiplexed connection that refused while busy takes leases again
+		c.retired = !c.enqueue() && c.active == 0
 	}
 	drop := c.retired && c.active == 0
 	p.mu.Unlock()

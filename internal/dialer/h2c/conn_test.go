@@ -264,3 +264,55 @@ func TestDataBeforeHeaders(t *testing.T) {
 		t.Fatal("timeout")
 	}
 }
+
+// TestMaxConcurrentStreamsLowered checks that a stream handed out before the
+// peer lowers SETTINGS_MAX_CONCURRENT_STREAMS is refused with ErrConnBusy
+// instead of opening a stream beyond the new limit.
+func TestMaxConcurrentStreamsLowered(t *testing.T) {
+	c, fr, srv := startConn(t)
+	// both sessions are handed out before the peer lowers the limit to 1
+	var sess [2]*Stream
+	for i := range sess {
+		s, err := c.Session(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess[i] = s.(*Stream)
+	}
+	if err := fr.WriteSettings(http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: 1}); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for acks := 0; acks < 2; { // the handshake SETTINGS and this one
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sf, ok := f.(*http2.SettingsFrame); ok && sf.IsAck() {
+			acks++
+		}
+	}
+
+	pr, err := (&http.Request{Method: "GET", URL: "https://example.com/"}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go sess[0].Do(ctx, pr, &http.Response{})
+	readRequestHeaders(t, fr, srv) // stream 1 stays open
+
+	if err := sess[1].Do(ctx, pr, &http.Response{}); !errors.Is(err, http.ErrConnBusy) || !errors.Is(err, ErrConnBusy) {
+		t.Fatalf("Do beyond the lowered limit returned %v, want http.ErrConnBusy and h2c.ErrConnBusy", err)
+	}
+	srv.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			return // no frame for the refused request
+		}
+		if _, ok := f.(*http2.HeadersFrame); ok {
+			t.Fatalf("refused request sent HEADERS on stream %d", f.Header().StreamID)
+		}
+	}
+}

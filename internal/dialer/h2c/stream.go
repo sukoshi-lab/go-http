@@ -166,11 +166,7 @@ func (s *Stream) CloseWithError(err error) error {
 		s.buf.CloseWithError(err)
 		// the stream can end on its own (END_STREAM), be reset by either side,
 		// or be closed by the user; the slot goes back exactly once
-		if s.slot != nil {
-			slot := s.slot
-			s.slot = nil
-			_, _ = slot.Release(false)
-		}
+		_, _ = s.Release(false)
 	})
 	return nil
 }
