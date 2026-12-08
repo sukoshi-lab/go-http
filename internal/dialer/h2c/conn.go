@@ -163,7 +163,7 @@ func NewConn(c net.Conn) *Conn {
 		done, err := ctrl.UpdatePeerSettings(sf, func(s http2.SettingID, old, new uint32) {
 			if s == http2.SettingInitialWindowSize {
 				// rfc9113 6.9.2
-				conn.condOutflow.L.Lock() // prevent frame writes until after ack is written
+				conn.condOutflow.L.Lock() // no stream takes outflow while the windows move
 				delta := new - old
 				conn.muActive.Lock()
 				for _, stream := range conn.activeStreams {
@@ -174,7 +174,15 @@ func NewConn(c net.Conn) *Conn {
 				conn.condOutflow.Broadcast()
 			}
 		})
-		defer done() // holding write lock, can read settings after ack is written and actions done
+		// RFC 9113 Section 6.5.3: "Once all values have been processed, the
+		// recipient MUST immediately emit a SETTINGS frame with the ACK flag
+		// set. Upon receiving a SETTINGS frame with the ACK flag set, the
+		// sender of the altered settings can rely on the values from the
+		// oldest unacknowledged SETTINGS frame having been applied."
+		// Taking the write lock waited for every frame written under the old
+		// values, and frames from here on read the new ones, so the ACK below
+		// follows the old frames without holding the lock.
+		done()
 		if err != nil {
 			var cerr http2.ConnectionError
 			var code = http2.ErrCodeProtocol
